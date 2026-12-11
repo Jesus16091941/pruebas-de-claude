@@ -1,0 +1,1493 @@
+c1de8f5ee38d5a5ffe15fdd63fda93149223ea43
+Añadir pruebas automáticas de la integración (pruebas/)
+
+
+ pruebas/.gitignore                           |   3 +
+ pruebas/README.md                            |  50 +++
+ pruebas/prueba_frontend.js                   | 237 +++++++++++++
+ pruebas/prueba_navegador.py                  | 372 ++++++++++++++++++++
+ pruebas/prueba_visual.py                     | 154 ++++++++
+ pruebas/stubs/fastapi/__init__.py            |  56 +++
+ pruebas/stubs/fastapi/middleware/__init__.py |   0
+ pruebas/stubs/fastapi/middleware/cors.py     |   2 +
+ pruebas/stubs/fastapi/responses.py           |   3 +
+ pruebas/stubs/sqlalchemy/__init__.py         |  10 +
+ pruebas/stubs/sqlalchemy/engine.py           |   4 +
+ pruebas/stubs/sqlalchemy/exc.py              |   2 +
+ pruebas/test_subida_archivos.py              | 507 +++++++++++++++++++++++++++
+ 13 files changed, 1400 insertions(+)
+diff --git a/pruebas/.gitignore b/pruebas/.gitignore
+new file mode 100644
+index 0000000..5ed4857
+--- /dev/null
++++ b/pruebas/.gitignore
+@@ -0,0 +1,3 @@
++# Capturas de prueba_visual.py y archivos temporales de Python
++capturas/
++__pycache__/
+diff --git a/pruebas/README.md b/pruebas/README.md
+new file mode 100644
+index 0000000..c25fdd4
+--- /dev/null
++++ b/pruebas/README.md
+@@ -0,0 +1,50 @@
++# Pruebas de VeciRed 2.0
++
++Todas se ejecutan desde la raíz del repositorio. Ninguna contacta Railway (staging o producción) ni ninguna base de datos: el backend y MariaDB se simulan.
++
++| Script | Qué prueba | Requiere | Comando |
++| --- | --- | --- | --- |
++| `test_subida_archivos.py` | Lógica real de `backend/main.py`: registro con token, subida de archivos (autenticación, propiedad, firmas, límites 12/3, envíos simultáneos, limpieza ante fallos) | Python 3.10+, `pytest`, `pydantic`, `starlette` | `python3 -m pytest -p no:cacheprovider pruebas/test_subida_archivos.py` |
++| `prueba_frontend.js` | `public/vecired.js`: backend según el dominio, token en registro, subida, login y logout | Node 18+ | `node pruebas/prueba_frontend.js` |
++| `prueba_navegador.py` | Comportamiento de INT-08, INT-13, INT-14 e INT-15 en Chrome (sin estilos) | `playwright` + Chromium o Chrome | `python3 pruebas/prueba_navegador.py` |
++| `prueba_visual.py` | Aspecto a 320, 390 y 1440 px, con capturas | Lo anterior **y acceso a internet** (Tailwind, fuentes e iconos vienen de CDN) | `python3 pruebas/prueba_visual.py` |
++
++Notas:
++
++- `test_subida_archivos.py` usa sustitutos mínimos de `fastapi` y `sqlalchemy` (`pruebas/stubs/`) y una base de datos en memoria. Comprueba la lógica, no FastAPI ni MariaDB reales: eso se prueba en staging.
++- Navegador: Playwright usa su Chromium (`python3 -m playwright install chromium`); si no está, busca Chrome en el sistema. Se puede forzar con `VECIRED_CHROME=/ruta/al/navegador`.
++- `prueba_visual.py` termina con código 2 y «NO VÁLIDA» si Tailwind no carga. Nunca da por aprobada una prueba sin estilos. Con `VECIRED_VISUAL_DIAGNOSTICO=1` solo verifica que el script funciona (resultado siempre «no válido»).
++- Las capturas quedan en `pruebas/capturas/` (ignoradas por Git).
++
++## Revisión visual manual (pendiente)
++
++Ejecutar `prueba_visual.py` con internet y revisar las capturas. Marcar cada casilla solo después de verlo.
++
++**Anchos:** 320 × 640, 390 × 844 y 1440 × 900.
++
++### INT-08 · Perfil del técnico (sesión de profesional simulada)
++- [ ] 320 px: los 3 botones de la barra inferior (Descartar, Vista previa, Guardar) se ven completos, sin texto cortado.
++- [ ] 320/390 px: el navegador flotante queda sobre la barra de acciones, sin taparla.
++- [ ] El campo «Nueva especialidad» y el botón Agregar no se desbordan; las etiquetas largas hacen salto de línea.
++- [ ] El contador «N / 600 caracteres» se ve y cambia a color de aviso sobre 550.
++- [ ] La vista previa (modal) cabe en pantalla a 320 px y se cierra con su botón.
++- [ ] Teclado: Tab recorre campo → Agregar → etiquetas (botón de quitar) con foco visible; Enter agrega.
++
++### INT-13 · Perfil público
++- [ ] Perfil real (`?profile=77`): el nombre no se reemplaza por la calificación; «Todas (0)» y un solo aviso de «sin opiniones».
++- [ ] Las pestañas de opiniones no se parten en 2 líneas a 320 px.
++- [ ] El tooltip del sello cabe en pantalla a 320 px; se abre con clic y con Enter, y se cierra con Escape.
++- [ ] Perfil de demostración: filtros «Con fotos», «5 estrellas» y «Ver más» funcionan.
++
++### INT-14 · Publicar solicitud
++- [ ] General y dirigida: el botón Publicar se ve completo a 320 px.
++- [ ] Dirigida sin profesional: el botón muestra «Elige un profesional para publicar» y el error se ve junto al selector.
++- [ ] Interruptor de urgencia apagado: texto y apariencia de estado apagado.
++- [ ] Franjas, presupuestos y fecha personalizada sin desbordes.
++- [ ] Teclado: radios de destino, selector, franjas y Publicar con foco visible y orden lógico.
++
++### INT-15 · Resumen de la solicitud
++- [ ] Solicitud general y solicitud dirigida: textos específicos de cada una.
++- [ ] 320/390 px: el aviso se apila y no tapa contenido.
++- [ ] Modificar vuelve a INT-14 con los datos, sin duplicar la solicitud.
++- [ ] Teclado y lector de pantalla: estados y botones con nombre accesible.
+diff --git a/pruebas/prueba_frontend.js b/pruebas/prueba_frontend.js
+new file mode 100644
+index 0000000..aad22a9
+--- /dev/null
++++ b/pruebas/prueba_frontend.js
+@@ -0,0 +1,237 @@
++// Ejecuta public/vecired.js en un entorno mínimo (sin navegador) para comprobar:
++//  1) qué backend elige según el dominio (cambio 6), y
++//  2) el registro de profesional: token guardado, Authorization en la subida,
++//     y sesión conservada si la subida falla (cambio 4).
++'use strict';
++const fs = require('fs');
++const path = require('path');
++const vm = require('vm');
++const assert = require('assert');
++
++// public/ del repositorio, relativo a este archivo (pruebas/../public)
++const PUBLIC = path.resolve(__dirname, '..', 'public');
++const codigo = fs.readFileSync(path.join(PUBLIC, 'vecired.js'), 'utf8');
++
++function almacen() {
++  const m = new Map();
++  return {
++    getItem: (k) => (m.has(k) ? m.get(k) : null),
++    setItem: (k, v) => m.set(k, String(v)),
++    removeItem: (k) => m.delete(k),
++    _m: m,
++  };
++}
++
++function cargar(hostname, respuestas) {
++  const llamadas = [];
++  const toasts = [];
++  const sessionStorage = almacen();
++  const localStorage = almacen();
++  localStorage.setItem('vecired:seed-version', '99'); // no sembrar cuentas demo
++  const document = {
++    readyState: 'loading',
++    addEventListener: () => {},
++    querySelectorAll: () => [],
++    querySelector: () => null,
++    createElement: () => ({ setAttribute() {}, appendChild() {}, classList: { add() {} }, remove() {} }),
++    body: { appendChild() {} },
++    documentElement: { classList: { add() {}, remove() {} }, clientWidth: 1000 },
++  };
++  const win = {
++    location: { hostname, pathname: '/INT-02.html', search: '', href: '' },
++    document, sessionStorage, localStorage,
++    addEventListener: () => {},
++    crypto: undefined,
++    navigator: { userAgent: 'node', geolocation: undefined },
++    matchMedia: () => ({ matches: false }),
++    setTimeout: (fn) => fn(),
++    console,
++    fetch: (url, opciones) => {
++      llamadas.push({ url, opciones });
++      const r = respuestas.shift();
++      if (!r) return Promise.reject(new Error('sin respuesta simulada'));
++      return Promise.resolve({ ok: r.status < 400, status: r.status, json: () => Promise.resolve(r.cuerpo) });
++    },
++  };
++  win.window = win;
++  vm.createContext(win);
++  vm.runInContext(codigo, win);
++  // Captura los avisos sin tocar el DOM.
++  return { win, llamadas, toasts, sessionStorage };
++}
++
++// FormData mínimo con la interfaz que usa vecired.js
++class FormDataFalso {
++  constructor() { this.e = []; }
++  append(k, v) { this.e.push([k, v]); }
++  has(k) { return this.e.some(([n]) => n === k); }
++}
++
++function formularioProfesional(conArchivos) {
++  const valores = {
++    correo: 'pro@prueba.cl', password: 'clave-larga-1', nombre: 'Pro Prueba', telefono: '9 1111 2222',
++    direccion: 'Calle 1', barrio: 'Centro', especialidad: 'Gasfitería', rut: '11.111.111-1',
++  };
++  const elementos = {};
++  for (const [k, v] of Object.entries(valores)) elementos[k] = { value: v };
++  elementos.comprobante = { files: conArchivos ? [{ name: 'c.pdf' }] : [] };
++  elementos.fotos_trabajos = { files: conArchivos ? [{ name: 'f1.png' }, { name: 'f2.png' }] : [] };
++  return {
++    elements: { namedItem: (n) => elementos[n] || null, [Symbol.iterator]: function* () {} },
++    getAttribute: (a) => (a === 'data-vr-perfil' ? 'certificado' : null),
++  };
++}
++
++async function main() {
++  // --- 1) Backend según dominio -------------------------------------------
++  const casos = [
++    ['veci-red2-0.vercel.app', 'https://vecired20-production.up.railway.app'],
++    ['veci-red2-0-git-fix-archivos-autenticacion-pro-int.vercel.app', 'https://vecired20-staging-int08.up.railway.app'],
++    ['veci-red2-0-abc123-pro-int.vercel.app', 'https://vecired20-staging-int08.up.railway.app'],
++    ['veci-red2-0-pro-int.vercel.app', 'https://vecired20-staging-int08.up.railway.app'],
++    ['localhost', 'https://vecired20-staging-int08.up.railway.app'],
++  ];
++  for (const [host, esperado] of casos) {
++    const { win } = cargar(host, []);
++    assert.strictEqual(win.VeciRed.API_BASE, esperado, host);
++  }
++  console.log('OK  backend según dominio (' + casos.length + ' dominios)');
++
++  // --- 2) Registro de profesional con archivos ----------------------------
++  {
++    const env = cargar('veci-red2-0-abc123-pro-int.vercel.app', [
++      { status: 201, cuerpo: { token: 'TOKEN-REGISTRO-XYZ', id_usuario: 42, nombre: 'Pro Prueba' } },
++      { status: 200, cuerpo: { cantidad: 3 } },
++    ]);
++    env.win.FormData = FormDataFalso;
++    vm.runInContext('FormData = window.FormData', env.win);
++    const usuario = await env.win.VeciRed.users.registerFromForm(formularioProfesional(true));
++    assert.ok(usuario && usuario.id === '42', 'usuario devuelto');
++    assert.strictEqual(env.llamadas.length, 2);
++    assert.strictEqual(env.llamadas[0].url, 'https://vecired20-staging-int08.up.railway.app/registro/profesional');
++    assert.strictEqual(env.llamadas[1].url, 'https://vecired20-staging-int08.up.railway.app/profesionales/42/archivos');
++    assert.strictEqual(env.llamadas[1].opciones.headers.Authorization, 'Bearer TOKEN-REGISTRO-XYZ');
++    assert.ok(!('Content-Type' in env.llamadas[1].opciones.headers), 'sin Content-Type manual');
++    assert.strictEqual(JSON.parse(env.sessionStorage.getItem('vecired:token')), 'TOKEN-REGISTRO-XYZ');
++    assert.ok(env.sessionStorage.getItem('vecired:user'), 'sesión guardada');
++    assert.ok(!JSON.parse(env.sessionStorage.getItem('vecired:user')).token, 'el token no va dentro del usuario');
++    console.log('OK  registro con archivos: token guardado y enviado como Authorization');
++  }
++
++  // --- 3) Registro sin archivos: no hay segunda llamada --------------------
++  {
++    const env = cargar('veci-red2-0-abc123-pro-int.vercel.app', [
++      { status: 201, cuerpo: { token: 'T2', id_usuario: 43, nombre: 'Pro Prueba' } },
++    ]);
++    env.win.FormData = FormDataFalso;
++    vm.runInContext('FormData = window.FormData', env.win);
++    const usuario = await env.win.VeciRed.users.registerFromForm(formularioProfesional(false));
++    assert.ok(usuario && usuario.id === '43');
++    assert.strictEqual(env.llamadas.length, 1);
++    assert.strictEqual(JSON.parse(env.sessionStorage.getItem('vecired:token')), 'T2');
++    console.log('OK  registro sin archivos: una sola llamada, sesión con token');
++  }
++
++  // --- 4) La subida falla (p. ej. 403/400): la cuenta conserva la sesión ---
++  {
++    const env = cargar('veci-red2-0-abc123-pro-int.vercel.app', [
++      { status: 201, cuerpo: { token: 'T3', id_usuario: 44, nombre: 'Pro Prueba' } },
++      { status: 400, cuerpo: { detail: 'Cada archivo debe pesar como máximo 5 MB' } },
++    ]);
++    env.win.FormData = FormDataFalso;
++    vm.runInContext('FormData = window.FormData', env.win);
++    const usuario = await env.win.VeciRed.users.registerFromForm(formularioProfesional(true));
++    assert.ok(usuario && usuario.id === '44', 'la cuenta creada conserva la sesión');
++    assert.ok(env.sessionStorage.getItem('vecired:user'));
++    assert.strictEqual(JSON.parse(env.sessionStorage.getItem('vecired:token')), 'T3');
++    console.log('OK  fallo en archivos: sesión conservada (antes se perdía)');
++  }
++
++  // --- 5) Registro rechazado (409): no se guarda nada ---------------------
++  {
++    const env = cargar('veci-red2-0-abc123-pro-int.vercel.app', [
++      { status: 409, cuerpo: { detail: 'El correo electrónico ya está registrado' } },
++    ]);
++    const usuario = await env.win.VeciRed.users.registerFromForm(formularioProfesional(true));
++    assert.strictEqual(usuario, null);
++    assert.strictEqual(env.llamadas.length, 1);
++    assert.strictEqual(env.sessionStorage.getItem('vecired:token'), null);
++    assert.strictEqual(env.sessionStorage.getItem('vecired:user'), null);
++    console.log('OK  registro rechazado: sin token ni sesión');
++  }
++
++  // --- 6) Login usa el backend del dominio y guarda el token ---------------
++  {
++    const env = cargar('veci-red2-0.vercel.app', [
++      { status: 200, cuerpo: { token: 'TL', id: 7, nombre: 'X', rol: 'tech', perfil: 'certificado' } },
++    ]);
++    const u = await env.win.VeciRed.users.authenticate('x@prueba.cl', 'clave');
++    assert.ok(u && u.id === 7);
++    assert.strictEqual(env.llamadas[0].url, 'https://vecired20-production.up.railway.app/login');
++    assert.strictEqual(JSON.parse(env.sessionStorage.getItem('vecired:token')), 'TL');
++    console.log('OK  login: backend según dominio y token guardado');
++  }
++  // --- 7) Logout: revoca el token en el backend del dominio y lo borra ----
++  {
++    const env = cargar('veci-red2-0-abc123-pro-int.vercel.app', [{ status: 204, cuerpo: {} }]);
++    env.sessionStorage.setItem('vecired:token', JSON.stringify('TOKEN-LOGOUT'));
++    env.sessionStorage.setItem('vecired:user', JSON.stringify({ id: '9', rol: 'tech' }));
++    env.win.VeciRed.users.logout();
++    await new Promise((r) => setImmediate(r));
++    assert.strictEqual(env.llamadas.length, 1);
++    assert.strictEqual(env.llamadas[0].url, 'https://vecired20-staging-int08.up.railway.app/logout');
++    assert.strictEqual(env.llamadas[0].opciones.method, 'POST');
++    assert.strictEqual(env.llamadas[0].opciones.headers.Authorization, 'Bearer TOKEN-LOGOUT');
++    assert.strictEqual(env.sessionStorage.getItem('vecired:token'), null);
++    assert.strictEqual(env.sessionStorage.getItem('vecired:user'), null);
++    console.log('OK  logout: revoca el token en el backend del dominio y lo borra');
++  }
++
++  // --- 8) Logout sin token: no llama al backend ------------------------------
++  {
++    const env = cargar('veci-red2-0.vercel.app', []);
++    env.win.VeciRed.users.logout();
++    await new Promise((r) => setImmediate(r));
++    assert.strictEqual(env.llamadas.length, 0);
++    console.log('OK  logout sin token: ninguna llamada');
++  }
++
++  // --- 9) Dominio de producción: registro y subida van a producción con token
++  {
++    const env = cargar('veci-red2-0.vercel.app', [
++      { status: 201, cuerpo: { token: 'TP', id_usuario: 50, nombre: 'Pro Prueba' } },
++      { status: 200, cuerpo: { cantidad: 3 } },
++    ]);
++    env.win.FormData = FormDataFalso;
++    vm.runInContext('FormData = window.FormData', env.win);
++    const usuario = await env.win.VeciRed.users.registerFromForm(formularioProfesional(true));
++    assert.ok(usuario && usuario.id === '50');
++    assert.deepStrictEqual(Array.from(env.llamadas, (l) => l.url), [
++      'https://vecired20-production.up.railway.app/registro/profesional',
++      'https://vecired20-production.up.railway.app/profesionales/50/archivos',
++    ]);
++    assert.strictEqual(env.llamadas[1].opciones.headers.Authorization, 'Bearer TP');
++    console.log('OK  dominio de producción: registro y subida a producción con token');
++  }
++
++  // --- 10) Registro sin token en la respuesta (backend antiguo): sin Authorization
++  {
++    const env = cargar('veci-red2-0-abc123-pro-int.vercel.app', [
++      { status: 201, cuerpo: { id_usuario: 51, nombre: 'Pro Prueba' } },
++      { status: 401, cuerpo: { detail: 'Inicia sesión para continuar' } },
++    ]);
++    env.win.FormData = FormDataFalso;
++    vm.runInContext('FormData = window.FormData', env.win);
++    env.sessionStorage.setItem('vecired:token', JSON.stringify('TOKEN-VIEJO'));
++    const usuario = await env.win.VeciRed.users.registerFromForm(formularioProfesional(true));
++    assert.ok(usuario && usuario.id === '51', 'la cuenta creada conserva la sesión');
++    // El objeto viene de otro contexto vm (otro Object.prototype): se comparan sus claves, no el prototipo.
++    assert.deepStrictEqual(Object.keys(env.llamadas[1].opciones.headers), [], 'sin token no se envía Authorization');
++    assert.strictEqual(env.sessionStorage.getItem('vecired:token'), null, 'no reutiliza un token anterior');
++    console.log('OK  registro sin token: no envía Authorization ni reutiliza un token anterior');
++  }
++
++  console.log('\nTodas las pruebas del frontend pasaron (10 casos).');
++}
++
++main().catch((e) => { console.error('FALLO:', e && e.stack || e); process.exit(1); });
+diff --git a/pruebas/prueba_navegador.py b/pruebas/prueba_navegador.py
+new file mode 100644
+index 0000000..f5bb738
+--- /dev/null
++++ b/pruebas/prueba_navegador.py
+@@ -0,0 +1,372 @@
++"""Prueba en navegador (Playwright) del comportamiento de INT-08, INT-13, INT-14 e INT-15.
++
++Uso, desde la raíz del repositorio:
++    python3 pruebas/prueba_navegador.py
++
++- Sirve public/ en un puerto libre de 127.0.0.1 (dominio local → vecired.js elige staging).
++- Simula las respuestas del backend de staging. Cualquier llamada a producción se bloquea
++  y hace fallar la prueba. No se contacta ningún backend real ni ninguna base de datos.
++- Prueba comportamiento, no apariencia: las hojas de estilo y scripts de CDN (Tailwind,
++  fuentes, Leaflet) se bloquean. Para la apariencia, ver pruebas/prueba_visual.py.
++- Navegador: el Chromium de Playwright; si no está instalado, Chrome del sistema.
++  Se puede forzar con la variable de entorno VECIRED_CHROME=/ruta/al/navegador.
++"""
++import json
++import os
++import re
++import shutil
++import socket
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++from playwright.sync_api import sync_playwright
++
++PUBLIC = Path(__file__).resolve().parent.parent / "public"
++STAGING = "https://vecired20-staging-int08.up.railway.app"
++PRODUCCION = "vecired20-production"
++ERROR_CDN = "tailwind is not defined"   # el CDN de Tailwind no carga sin red; no es un error del código
++
++resultados = []
++
++
++def ok(cond, texto):
++    resultados.append((bool(cond), texto))
++    print(("OK   " if cond else "FALLO") + "  " + texto)
++
++
++def puerto_libre():
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def lanzar_navegador(p):
++    ruta = os.environ.get("VECIRED_CHROME")
++    if ruta:
++        return p.chromium.launch(executable_path=ruta, args=["--no-sandbox"])
++    try:
++        return p.chromium.launch(args=["--no-sandbox"])
++    except Exception:
++        for candidato in ("google-chrome", "chromium", "chromium-browser"):
++            encontrado = shutil.which(candidato)
++            if encontrado:
++                return p.chromium.launch(executable_path=encontrado, args=["--no-sandbox"])
++        raise SystemExit("No hay navegador: instala uno con 'python3 -m playwright install chromium' "
++                         "o indica VECIRED_CHROME=/ruta/al/navegador")
++
++
++PERFIL_PRIVADO = {
++    "nombre_legal": "Pro Prueba", "nombre_publico": "Pro", "especialidad": "Gasfitería",
++    "descripcion": "", "tarifa_visita": None, "tarifa_urgencia": None, "radio_cobertura_km": 5,
++    "etiquetas": ["Calefont"], "certificaciones": [], "privacidad": {}, "notificaciones": {},
++    "estado_verificacion": "pendiente", "barrio": "Centro",
++}
++PERFIL_PUBLICO = {
++    "id": 77, "nombre_corto": "Pro P.", "nombre_publico": "Pro", "especialidad": "Gasfitería",
++    "verificado": False, "etiquetas": [], "trabajos": [], "certificaciones": [], "comunas": [],
++    "barrio": "Centro", "descripcion": "", "radio_cobertura_km": 5,
++}
++SESION = {"user": {"id": "77", "nombre": "Pro Prueba", "rol": "tech", "perfil": "certificado"},
++          "token": "TOKEN77"}
++
++
++class Entorno:
++    def __init__(self, browser, base, permitir_cdn=False):
++        self.browser = browser
++        self.base = base
++        # prueba_visual.py lo activa: necesita Tailwind, fuentes e iconos reales del CDN.
++        self.permitir_cdn = permitir_cdn
++
++    def abrir(self, ruta, sesion=None, ancho=390, alto=844):
++        estado = {"produccion": [], "api": [], "errores": []}
++        context = self.browser.new_context(viewport={"width": ancho, "height": alto})
++        if sesion:
++            context.add_init_script(
++                "sessionStorage.setItem('vecired:user', %s);sessionStorage.setItem('vecired:token', %s);"
++                "sessionStorage.setItem('vecired:role', %s);"
++                % (json.dumps(json.dumps(sesion["user"])), json.dumps(json.dumps(sesion["token"])),
++                   json.dumps(json.dumps("tech"))))
++        base = self.base
++
++        def ruta_red(route):
++            url = route.request.url
++            if url.startswith(base):
++                return route.continue_()
++            if PRODUCCION in url:
++                estado["produccion"].append(url)
++                return route.abort()
++            if url.startswith(STAGING):
++                req = route.request
++                estado["api"].append((req.method, url.replace(STAGING, ""),
++                                      req.headers.get("authorization"), req.post_data))
++                if req.method == "OPTIONS":
++                    return route.fulfill(status=204)
++                cuerpo = {}
++                if url.endswith("/profesionales/me/perfil") and req.method == "GET":
++                    cuerpo = PERFIL_PRIVADO
++                elif url.endswith("/profesionales/me/perfil") and req.method == "PUT":
++                    cuerpo = {**PERFIL_PRIVADO, **json.loads(req.post_data or "{}")}
++                elif url.endswith("/profesionales/77/perfil-publico"):
++                    cuerpo = PERFIL_PUBLICO
++                elif url.endswith("/logout"):
++                    return route.fulfill(status=204, headers={"Access-Control-Allow-Origin": "*"})
++                return route.fulfill(status=200, content_type="application/json", body=json.dumps(cuerpo),
++                                     headers={"Access-Control-Allow-Origin": "*"})
++            if self.permitir_cdn:
++                return route.continue_()
++            return route.abort()   # CDN y demás: sin red
++
++        context.route("**/*", ruta_red)
++        page = context.new_page()
++        page.on("pageerror", lambda e: None if ERROR_CDN in str(e) else estado["errores"].append(str(e)))
++        page.on("dialog", lambda d: d.dismiss())
++        page.goto(base + ruta, wait_until="load")
++        page.wait_for_timeout(600)
++        return context, page, estado
++
++
++def chips(page):
++    return page.eval_on_selector_all(
++        "#tags-container > *", "els => els.map(e => (e.firstElementChild || e).textContent.trim())")
++
++
++def probar_int08(env):
++    ctx, page, est = env.abrir("/INT-08.html", SESION, ancho=320)
++    page.wait_for_function("document.querySelector('#tags-container') && "
++                           "document.querySelector('#tags-container').textContent.includes('Calefont')",
++                           timeout=5000)
++    ok(page.title() == "INT-08 Perfil del técnico | VeciRed", "INT-08: <title> de v0.app")
++    ok(page.locator("#tag-add").count() == 0, "INT-08: no existe el botón duplicado #tag-add")
++    ok(page.locator(".vr-action-bar").count() == 1, "INT-08: barra de acciones con clase vr-action-bar")
++    ok("min-w-0" in (page.get_attribute("#tag-input", "class") or "")
++       and "shrink-0" in (page.get_attribute("#tag-agregar", "class") or ""),
++       "INT-08: clases anti-desbordamiento en campo y botón")
++    ok(page.eval_on_selector("#tag-input", "e => e.labels.length === 1 && "
++                             "e.labels[0].textContent.trim() === 'Nueva especialidad'"),
++       "INT-08: el campo tiene su etiqueta accesible «Nueva especialidad»")
++    ok(any(m == "GET" and u == "/profesionales/me/perfil" and a == "Bearer TOKEN77"
++           for m, u, a, _ in est["api"]), "INT-08: carga el perfil desde staging con el token")
++    ok(chips(page) == ["Calefont"], "INT-08: muestra la especialidad guardada una sola vez")
++
++    # Contador (int-08.js): formato, umbral de aviso y límite
++    page.fill("#bio-input", "a" * 120)
++    ok(page.text_content("#char-counter").strip() == "120 / 600 caracteres", "INT-08: contador al escribir (120)")
++    ok("text-error" not in (page.get_attribute("#char-counter", "class") or ""), "INT-08: contador sin aviso bajo 550")
++    page.fill("#bio-input", "b" * 560)
++    ok(page.text_content("#char-counter").strip() == "560 / 600 caracteres"
++       and "text-error" in (page.get_attribute("#char-counter", "class") or ""),
++       "INT-08: contador marca aviso sobre 550 (560)")
++    page.fill("#bio-input", "Descripción de prueba")
++    ok(page.text_content("#char-counter").strip() == "21 / 600 caracteres", "INT-08: contador al acortar (21)")
++
++    # Etiquetas (int-08.js)
++    page.fill("#tag-input", "Termos")
++    page.click("#tag-agregar")
++    page.fill("#tag-input", "Duchas")
++    page.press("#tag-input", "Enter")
++    page.fill("#tag-input", "termos")
++    page.click("#tag-agregar")
++    ok(chips(page) == ["Calefont", "Termos", "Duchas"],
++       "INT-08: agrega con botón y con Enter, sin duplicados (%s)" % chips(page))
++    page.locator("#tags-container > *").first.locator("button").click()
++    ok(chips(page) == ["Termos", "Duchas"], "INT-08: elimina una especialidad (%s)" % chips(page))
++
++    # Vista previa (modal de int-08.js) con los datos actuales
++    page.locator('[data-int08-accion="vista-previa"]').first.click()
++    modal = page.locator("#modalVistaPrevia")
++    ok(modal.is_visible() and "Termos, Duchas" in (modal.text_content() or ""),
++       "INT-08: la vista previa abre y muestra las especialidades actuales")
++    page.locator("#modalVistaPrevia [data-vista-cerrar]").first.click()
++    ok(not modal.is_visible(), "INT-08: la vista previa se cierra")
++
++    # Guardado
++    page.locator('[data-int08-accion="guardar"]').first.click()
++    page.wait_for_timeout(600)
++    puts = [(a, b) for m, u, a, b in est["api"] if m == "PUT"]
++    ok(len(puts) == 1, "INT-08: guardar envía exactamente 1 PUT")
++    if puts:
++        cuerpo = json.loads(puts[0][1])
++        ok(puts[0][0] == "Bearer TOKEN77", "INT-08: el PUT lleva el token")
++        ok(cuerpo.get("etiquetas") == ["Termos", "Duchas"], "INT-08: el PUT guarda las especialidades actuales")
++        ok(cuerpo.get("descripcion") == "Descripción de prueba", "INT-08: el PUT guarda la descripción")
++
++    # Cierre de sesión desde vecired.js: revoca el token en staging
++    page.evaluate("window.VeciRed.users.logout()")
++    page.wait_for_timeout(300)
++    logouts = [a for m, u, a, _ in est["api"] if m == "POST" and u == "/logout"]
++    ok(logouts == ["Bearer TOKEN77"], "vecired.js: logout llama a staging /logout con el token")
++    ok(page.evaluate("sessionStorage.getItem('vecired:token')") is None, "vecired.js: logout borra el token")
++
++    ok(not est["produccion"], "INT-08: ninguna llamada a producción")
++    ok(not est["errores"], "INT-08: sin errores de JavaScript %s" % est["errores"][:2])
++    ctx.close()
++
++
++def probar_int13(env):
++    ctx, page, est = env.abrir("/INT-13.html?profile=77")
++    page.wait_for_function("document.title.indexOf('Pro P.') === 0", timeout=5000)
++    page.wait_for_timeout(300)
++    avisos = lambda: page.eval_on_selector_all(
++        "p[role=status]", "els => els.filter(e => !e.hidden && /Aún no hay opiniones/.test(e.textContent)).length")
++    ok(avisos() == 0, "INT-13 real: sin el aviso extra de v0.app al cargar")
++    pestanas = page.locator("[data-review-tabs] > button")
++    for i in range(pestanas.count()):
++        pestanas.nth(i).click()
++    ok(avisos() == 0, "INT-13 real: sin avisos duplicados al pulsar las %d pestañas" % pestanas.count())
++    ok(pestanas.count() > 0 and pestanas.first.text_content().strip() == "Todas (0)",
++       "INT-13 real: la pestaña dice «Todas (0)» (int-13.js)")
++    ok(page.locator("button:has-text('opiniones restantes'), button:has-text('opiniones más')").count() == 0,
++       "INT-13 real: sin botón «Ver más» de ejemplo")
++
++    # Tooltip: el return de perfiles reales está después; debe seguir funcionando entero
++    boton = page.locator('button[aria-label="Más información sobre el sello"]')
++    tip = page.locator("#vr-seal-tip")
++    ok(boton.count() == 1, "INT-13 real: tooltip del sello presente")
++    if boton.count():
++        boton.click()
++        ok(tip.is_visible() and boton.get_attribute("aria-expanded") == "true",
++           "INT-13 real: clic abre el tooltip (aria-expanded=true)")
++        page.keyboard.press("Escape")
++        ok(not tip.is_visible() and boton.get_attribute("aria-expanded") == "false",
++           "INT-13 real: Escape cierra el tooltip")
++        boton.focus()
++        page.keyboard.press("Enter")
++        ok(tip.is_visible(), "INT-13 real: se abre con teclado (Enter)")
++        page.locator("h1").first.click()
++        ok(not tip.is_visible(), "INT-13 real: clic fuera cierra el tooltip")
++        ok(len((tip.text_content() or "").strip()) > 0, "INT-13 real: el tooltip tiene texto")
++    ok(any(u == "/profesionales/77/perfil-publico" for _, u, _, _ in est["api"]),
++       "INT-13 real: pide el perfil a staging")
++    ok(not est["produccion"], "INT-13 real: ninguna llamada a producción")
++    ok(not est["errores"], "INT-13 real: sin errores de JavaScript %s" % est["errores"][:2])
++    ctx.close()
++
++    ctx, page, est = env.abrir("/INT-13.html")
++    lista = ".space-y-space-lg.mt-space-md > article"
++    visibles = lambda: page.eval_on_selector_all(lista, "els => els.filter(e => !e.hidden && e.offsetParent !== null).length")
++    pestanas = page.locator("[data-review-tabs] > button")
++    todas = page.eval_on_selector_all(lista, "els => els.length")
++    ok(pestanas.count() == 3 and todas > 0, "INT-13 demo: pestañas y %d opiniones de ejemplo" % todas)
++    if pestanas.count() == 3:
++        pestanas.nth(2).click()
++        cinco = visibles()
++        ok(pestanas.nth(2).get_attribute("aria-pressed") == "true" and cinco <= todas,
++           "INT-13 demo: filtro «5 estrellas» activo (%d de %d)" % (cinco, todas))
++        pestanas.nth(0).click()
++        ok(visibles() == min(3, todas), "INT-13 demo: «Todas» muestra las 3 primeras (%d)" % visibles())
++    ok(page.locator('button[aria-label="Más información sobre el sello"]').count() == 1,
++       "INT-13 demo: tooltip del sello presente")
++    ok(not est["errores"], "INT-13 demo: sin errores de JavaScript %s" % est["errores"][:2])
++    ctx.close()
++
++
++def probar_int14(env):
++    # Una sola llamada final a updateDestinationUI() tras refreshCategory()
++    fuente = (PUBLIC / "INT-14.html").read_text(encoding="utf-8")
++    llamadas = len(re.findall(r"updateDestinationUI\(\);", fuente))
++    # Bloque final del script de inicio: desde la ÚLTIMA llamada a refreshCategory() hasta su </script>
++    inicio_final = fuente.rfind("refreshCategory();")
++    bloque_final = fuente[inicio_final:fuente.find("</script>", inicio_final)] if inicio_final != -1 else ""
++    ok(llamadas == 3, "INT-14: 3 llamadas a updateDestinationUI() en total (radio, selector, final): %d" % llamadas)
++    ok(bloque_final.count("updateDestinationUI();") == 1,
++       "INT-14: exactamente 1 llamada final, sin duplicado (%d)" % bloque_final.count("updateDestinationUI();"))
++
++    ctx, page, est = env.abrir("/INT-14.html?profile=seed-t-lucia")
++    ok(page.locator('input[name="vr-request-destination"][value="specific"]').is_checked(),
++       "INT-14: ?profile= marca «solicitud dirigida»")
++    ok("Lucía Muñoz" in (page.text_content("#vr-request-destination-status") or ""),
++       "INT-14: el estado nombra a la profesional de la URL")
++    ok(page.eval_on_selector("#vr-specific-professional-wrap", "e => !e.classList.contains('hidden')"),
++       "INT-14: el selector de profesional está visible")
++    ok(not est["errores"], "INT-14 dirigida: sin errores de JavaScript %s" % est["errores"][:2])
++    ctx.close()
++
++    ctx, page, est = env.abrir("/INT-14.html?destino=general")
++    ok(page.locator('input[name="vr-request-destination"][value="general"]').is_checked(),
++       "INT-14: ?destino=general marca «solicitud general»")
++    ok(not est["errores"], "INT-14 general: sin errores de JavaScript %s" % est["errores"][:2])
++    ctx.close()
++
++    # Publicación dirigida sin profesional: debe bloquearse (clic y teclado)
++    ctx, page, est = env.abrir("/INT-14.html")
++    page.check('input[name="vr-request-destination"][value="specific"]')
++    page.select_option("#vr-specific-professional", "")
++    # INT-14 reescribe el data-go del botón con parámetros (INT-15.html?destino=...): se busca por prefijo.
++    publicar = page.locator('[data-go^="INT-15.html"]').filter(has_text=re.compile("Elige un profesional|Publicar"))
++    ok(publicar.count() == 1, "INT-14: hay exactamente 1 botón de publicar (%d)" % publicar.count())
++    boton = publicar.first
++    antes = page.evaluate("localStorage.getItem('vecired:agenda:requests:v1')")
++    ok(boton.get_attribute("aria-disabled") == "true"
++       and "Elige un profesional para publicar" in (boton.text_content() or ""),
++       "INT-14: sin profesional, el botón queda deshabilitado y lo indica")
++    # aria-disabled no impide el clic de un usuario real; Playwright sí lo espera, así que se fuerza
++    # para comprobar que es INT-14 quien bloquea la publicación.
++    boton.click(force=True)
++    page.wait_for_timeout(400)
++    ok(page.url.split("?")[0].endswith("/INT-14.html"), "INT-14: el clic no navega a INT-15")
++    ok(page.eval_on_selector("#vr-specific-professional-error", "e => !e.classList.contains('hidden')")
++       and page.get_attribute("#vr-specific-professional", "aria-invalid") == "true",
++       "INT-14: muestra el error y marca el selector como inválido")
++    ok(page.evaluate("document.activeElement && document.activeElement.id") == "vr-specific-professional",
++       "INT-14: el foco va al selector de profesional")
++    boton.focus()
++    page.keyboard.press("Enter")
++    page.wait_for_timeout(400)
++    ok(page.url.split("?")[0].endswith("/INT-14.html"), "INT-14: Enter tampoco publica")
++    ok(page.evaluate("localStorage.getItem('vecired:agenda:requests:v1')") == antes,
++       "INT-14: no se guarda ninguna solicitud")
++    page.select_option("#vr-specific-professional", "seed-t-lucia")
++    ok(boton.get_attribute("aria-disabled") == "false" and "Lucía" in (boton.text_content() or "")
++       and page.eval_on_selector("#vr-specific-professional-error", "e => e.classList.contains('hidden')"),
++       "INT-14: al elegir profesional se habilita y se quita el error")
++    # Caso contrario: con profesional elegido, publicar sí avanza y guarda (la prueba distingue ambos casos)
++    page.fill("#serviceDescription", "Se cortó la luz de la cocina y salta el automático.")
++    boton.click(force=True)
++    page.wait_for_timeout(1200)
++    guardadas = json.loads(page.evaluate("localStorage.getItem('vecired:agenda:requests:v1')") or "[]")
++    ok("/INT-15.html" in page.url and "profile=seed-t-lucia" in page.url,
++       "INT-14: con profesional elegido, publicar navega a INT-15 dirigida")
++    ok(len(guardadas) == 1 and guardadas[0].get("destino") == "specific"
++       and guardadas[0].get("profileId") == "seed-t-lucia",
++       "INT-14: con profesional elegido se guarda 1 solicitud dirigida")
++    ok(not est["errores"], "INT-14 bloqueo: sin errores de JavaScript %s" % est["errores"][:2])
++    ok(not est["produccion"], "INT-14: ninguna llamada a producción")
++    ctx.close()
++
++
++def probar_int15(env):
++    ctx, page, est = env.abrir("/INT-15.html")
++    ok(not est["errores"], "INT-15: carga sin errores de JavaScript %s" % est["errores"][:2])
++    ok(not est["produccion"], "INT-15: ninguna llamada a producción")
++    ctx.close()
++
++
++def main():
++    if not (PUBLIC / "vecired.js").is_file():
++        raise SystemExit("No encuentro public/vecired.js en %s" % PUBLIC)
++    puerto = puerto_libre()
++    servidor = subprocess.Popen([sys.executable, "-m", "http.server", str(puerto), "--bind", "127.0.0.1"],
++                                cwd=PUBLIC, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    time.sleep(1)
++    try:
++        with sync_playwright() as p:
++            browser = lanzar_navegador(p)
++            env = Entorno(browser, "http://127.0.0.1:%d" % puerto)
++            for prueba in (probar_int08, probar_int13, probar_int14, probar_int15):
++                try:
++                    prueba(env)
++                except Exception as error:   # una pantalla que falla no oculta las demás
++                    ok(False, "%s se interrumpió: %s" % (prueba.__name__, str(error).splitlines()[0]))
++            browser.close()
++    finally:
++        servidor.terminate()
++
++    fallos = [t for c, t in resultados if not c]
++    print("\n%d comprobaciones, %d fallos" % (len(resultados), len(fallos)))
++    sys.exit(1 if fallos else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/pruebas/prueba_visual.py b/pruebas/prueba_visual.py
+new file mode 100644
+index 0000000..3d45080
+--- /dev/null
++++ b/pruebas/prueba_visual.py
+@@ -0,0 +1,154 @@
++"""Pruebas visuales de INT-08, INT-13, INT-14 e INT-15 a 320, 390 y 1440 px de ancho.
++
++Uso, desde la raíz del repositorio y CON acceso a internet (Tailwind, fuentes e iconos
++se cargan desde CDN):
++    python3 pruebas/prueba_visual.py
++
++- Guarda capturas de página completa en pruebas/capturas/ para revisarlas a mano.
++- Comprueba automáticamente: sin desplazamiento horizontal, botones clave dentro de la
++  pantalla y sin texto cortado, y que el navegador flotante no tape la barra de acciones.
++- Si Tailwind NO carga, las pruebas NO son válidas: el script lo dice y termina con
++  código 2. Nunca las da por aprobadas sin estilos.
++- Backend simulado como en prueba_navegador.py: no contacta staging, producción ni
++  ninguna base de datos.
++
++Las comprobaciones automáticas no sustituyen la revisión de las capturas.
++
++Diagnóstico del propio script (sin internet): VECIRED_VISUAL_DIAGNOSTICO=1 ejecuta las
++comprobaciones aunque Tailwind no cargue, solo para verificar que el script funciona.
++En ese modo el resultado SIEMPRE es "no válido" (código 2) y no se guardan capturas.
++"""
++import os
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import prueba_navegador as base   # noqa: E402  (reutiliza servidor, navegador y backend simulado)
++from playwright.sync_api import sync_playwright   # noqa: E402
++
++CAPTURAS = Path(__file__).resolve().parent / "capturas"
++DIAGNOSTICO = os.environ.get("VECIRED_VISUAL_DIAGNOSTICO") == "1"
++ANCHOS = [(320, 640), (390, 844), (1440, 900)]
++PANTALLAS = [
++    ("INT-08", "/INT-08.html", True),
++    ("INT-13-real", "/INT-13.html?profile=77", False),
++    ("INT-13-demo", "/INT-13.html", False),
++    ("INT-14-general", "/INT-14.html?destino=general", False),
++    ("INT-14-dirigida", "/INT-14.html?profile=seed-t-lucia", False),
++    ("INT-15", "/INT-15.html", False),
++]
++
++# Elementos que no deben salirse de la pantalla ni cortar su texto
++CLAVE = {
++    "INT-08": ["#tag-input", "#tag-agregar", ".vr-action-bar button"],
++    "INT-13-real": ["[data-review-tabs] > button", 'button[aria-label="Más información sobre el sello"]'],
++    "INT-13-demo": ["[data-review-tabs] > button"],
++    "INT-14-general": ['[data-go^="INT-15.html"]', 'input[name="vr-request-destination"]'],
++    "INT-14-dirigida": ['[data-go^="INT-15.html"]', "#vr-specific-professional"],
++    "INT-15": ["main a, main button"],
++}
++
++JS_TAILWIND = """() => {
++  // Tailwind activo: el script del CDN define window.tailwind y una utilidad conocida produce estilo.
++  const p = document.createElement('div');
++  p.className = 'hidden';
++  document.body.appendChild(p);
++  const oculto = getComputedStyle(p).display === 'none';
++  p.remove();
++  return typeof window.tailwind !== 'undefined' && oculto;
++}"""
++
++JS_DESBORDE = """() => ({
++  ancho: window.innerWidth,
++  scroll: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth)
++})"""
++
++JS_FUERA = """(sel) => Array.from(document.querySelectorAll(sel))
++  .filter(e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed')
++  .map(e => {
++    const r = e.getBoundingClientRect();
++    const fuera = r.left < -1 || r.right > window.innerWidth + 1;
++    const cortado = e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).overflow !== 'visible';
++    return (fuera || cortado) ? ((e.id ? '#' + e.id : e.tagName) + ' "' + (e.textContent || e.value || '').trim().slice(0, 30) + '"'
++      + (fuera ? ' fuera de pantalla' : '') + (cortado ? ' texto cortado' : '')) : null;
++  }).filter(Boolean)"""
++
++JS_SOLAPE = """() => {
++  const nav = document.querySelector('.vr-screen-nav');
++  const barra = document.querySelector('.vr-action-bar');
++  if (!nav || !barra) return null;
++  const a = nav.getBoundingClientRect(), b = barra.getBoundingClientRect();
++  if (getComputedStyle(nav).opacity === '0') return false;
++  return !(a.bottom <= b.top || a.top >= b.bottom || a.right <= b.left || a.left >= b.right);
++}"""
++
++
++def main():
++    CAPTURAS.mkdir(exist_ok=True)
++    puerto = base.puerto_libre()
++    servidor = subprocess.Popen([sys.executable, "-m", "http.server", str(puerto), "--bind", "127.0.0.1"],
++                                cwd=base.PUBLIC, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    time.sleep(1)
++    sin_estilos = []
++    try:
++        with sync_playwright() as p:
++            browser = base.lanzar_navegador(p)
++            env = base.Entorno(browser, "http://127.0.0.1:%d" % puerto, permitir_cdn=True)
++            for nombre, ruta, con_sesion in PANTALLAS:
++                for ancho, alto in ANCHOS:
++                    etiqueta = "%s @ %dpx" % (nombre, ancho)
++                    ctx, page, est = env.abrir(ruta, base.SESION if con_sesion else None, ancho=ancho, alto=alto)
++                    try:
++                        page.wait_for_load_state("networkidle", timeout=15000)
++                    except Exception:
++                        pass
++                    page.wait_for_timeout(800)
++                    if not page.evaluate(JS_TAILWIND):
++                        sin_estilos.append(etiqueta)
++                        print("NO VÁLIDA  %s: Tailwind no cargó (¿sin internet?)" % etiqueta)
++                        if not DIAGNOSTICO:
++                            ctx.close()
++                            continue
++                    archivo = CAPTURAS / ("%s-%d.png" % (nombre, ancho))
++                    if not DIAGNOSTICO:
++                        page.screenshot(path=str(archivo), full_page=True)
++                    d = page.evaluate(JS_DESBORDE)
++                    base.ok(d["scroll"] <= d["ancho"] + 1,
++                            "%s: sin desplazamiento horizontal (contenido %d px, ventana %d px)"
++                            % (etiqueta, d["scroll"], d["ancho"]))
++                    for sel in CLAVE.get(nombre, []):
++                        problemas = page.evaluate(JS_FUERA, sel)
++                        base.ok(not problemas, "%s: %s dentro de pantalla y sin cortes %s"
++                                % (etiqueta, sel, problemas[:3] if problemas else ""))
++                    if nombre == "INT-08":
++                        solape = page.evaluate(JS_SOLAPE)
++                        base.ok(solape is not True, "%s: el navegador flotante no tapa la barra de acciones" % etiqueta)
++                    base.ok(not est["produccion"], "%s: ninguna llamada a producción" % etiqueta)
++                    base.ok(not est["errores"], "%s: sin errores de JavaScript %s" % (etiqueta, est["errores"][:2]))
++                    if not DIAGNOSTICO:
++                        print("        captura: %s" % archivo)
++                    ctx.close()
++            browser.close()
++    finally:
++        servidor.terminate()
++
++    total = len(PANTALLAS) * len(ANCHOS)
++    if DIAGNOSTICO:
++        fallos = [t for c, t in base.resultados if not c]
++        print("\nDIAGNÓSTICO: el script ejecutó %d comprobaciones (%d fallos) SIN estilos reales. "
++              "Esto NO es una prueba visual válida." % (len(base.resultados), len(fallos)))
++        sys.exit(2)
++    if sin_estilos:
++        print("\nPRUEBAS VISUALES NO VÁLIDAS: %d de %d combinaciones sin Tailwind. "
++              "Ejecútalas en un equipo con acceso a internet." % (len(sin_estilos), total))
++        sys.exit(2)
++    fallos = [t for c, t in base.resultados if not c]
++    print("\n%d comprobaciones automáticas, %d fallos. Revisa además las capturas en %s"
++          % (len(base.resultados), len(fallos), CAPTURAS))
++    sys.exit(1 if fallos else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/pruebas/stubs/fastapi/__init__.py b/pruebas/stubs/fastapi/__init__.py
+new file mode 100644
+index 0000000..c075b30
+--- /dev/null
++++ b/pruebas/stubs/fastapi/__init__.py
+@@ -0,0 +1,56 @@
++"""Sustituto mínimo de FastAPI para ejecutar la lógica de main.py sin red.
++
++Solo se prueba la lógica de las funciones (autenticación, propiedad, límites,
++firmas, limpieza). El análisis HTTP real de FastAPI no se ejecuta aquí.
++"""
++
++
++class HTTPException(Exception):
++    def __init__(self, status_code, detail=None):
++        super().__init__(detail)
++        self.status_code = status_code
++        self.detail = detail
++
++
++class FastAPI:
++    def __init__(self, *a, **k):
++        self.rutas = {}
++
++    def add_middleware(self, *a, **k):
++        pass
++
++    def _registrar(self, metodo, ruta):
++        def deco(fn):
++            self.rutas[(metodo, ruta)] = fn
++            return fn
++        return deco
++
++    def get(self, ruta, **k):
++        return self._registrar("GET", ruta)
++
++    def post(self, ruta, **k):
++        return self._registrar("POST", ruta)
++
++    def put(self, ruta, **k):
++        return self._registrar("PUT", ruta)
++
++
++def File(default=None, **k):
++    return default
++
++
++def Form(default=None, **k):
++    return default
++
++
++def Header(default=None, **k):
++    return default
++
++
++class UploadFile:
++    pass
++
++
++class Response:
++    def __init__(self, status_code=200, **k):
++        self.status_code = status_code
+diff --git a/pruebas/stubs/fastapi/middleware/__init__.py b/pruebas/stubs/fastapi/middleware/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/pruebas/stubs/fastapi/middleware/cors.py b/pruebas/stubs/fastapi/middleware/cors.py
+new file mode 100644
+index 0000000..9543402
+--- /dev/null
++++ b/pruebas/stubs/fastapi/middleware/cors.py
+@@ -0,0 +1,2 @@
++class CORSMiddleware:
++    pass
+diff --git a/pruebas/stubs/fastapi/responses.py b/pruebas/stubs/fastapi/responses.py
+new file mode 100644
+index 0000000..77ed1ad
+--- /dev/null
++++ b/pruebas/stubs/fastapi/responses.py
+@@ -0,0 +1,3 @@
++class FileResponse:
++    def __init__(self, path, **k):
++        self.path = path
+diff --git a/pruebas/stubs/sqlalchemy/__init__.py b/pruebas/stubs/sqlalchemy/__init__.py
+new file mode 100644
+index 0000000..cca5814
+--- /dev/null
++++ b/pruebas/stubs/sqlalchemy/__init__.py
+@@ -0,0 +1,10 @@
++class _Texto(str):
++    pass
++
++
++def text(sql):
++    return _Texto(sql)
++
++
++def create_engine(*a, **k):
++    return None
+diff --git a/pruebas/stubs/sqlalchemy/engine.py b/pruebas/stubs/sqlalchemy/engine.py
+new file mode 100644
+index 0000000..659ac1c
+--- /dev/null
++++ b/pruebas/stubs/sqlalchemy/engine.py
+@@ -0,0 +1,4 @@
++class URL:
++    @staticmethod
++    def create(**k):
++        return None
+diff --git a/pruebas/stubs/sqlalchemy/exc.py b/pruebas/stubs/sqlalchemy/exc.py
+new file mode 100644
+index 0000000..43be1e3
+--- /dev/null
++++ b/pruebas/stubs/sqlalchemy/exc.py
+@@ -0,0 +1,2 @@
++class IntegrityError(Exception):
++    pass
+diff --git a/pruebas/test_subida_archivos.py b/pruebas/test_subida_archivos.py
+new file mode 100644
+index 0000000..ac8be44
+--- /dev/null
++++ b/pruebas/test_subida_archivos.py
+@@ -0,0 +1,507 @@
++"""Pruebas de la lógica de subida de archivos y registro (Etapa 1 · Seguridad).
++
++Ejecuta las funciones reales de backend/main.py con:
++- sustitutos mínimos de fastapi y sqlalchemy (carpeta stubs/), y
++- una base de datos en memoria que imita las consultas que usa main.py.
++
++No prueba el análisis HTTP de FastAPI ni MariaDB real: eso queda para staging.
++"""
++import asyncio
++import hashlib
++import importlib.util
++import shutil
++import sys
++import tempfile
++import threading
++import time
++import types
++from pathlib import Path
++
++import pytest
++
++AQUI = Path(__file__).resolve().parent
++# Raíz del repositorio: la carpeta que contiene pruebas/ (funciona desde cualquier directorio)
++REPO = AQUI.parent
++sys.path.insert(0, str(AQUI / "stubs"))
++
++PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
++JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
++PDF = b"%PDF-1.7\n" + b"\x00" * 64
++
++
++# ---------------------------------------------------------------------------
++# Base de datos en memoria
++# ---------------------------------------------------------------------------
++
++class Resultado:
++    def __init__(self, filas=None, lastrowid=None, escalar=None):
++        self._filas = filas or []
++        self.lastrowid = lastrowid
++        self._escalar = escalar
++
++    def mappings(self):
++        return self
++
++    def first(self):
++        return self._filas[0] if self._filas else None
++
++    def all(self):
++        return list(self._filas)
++
++    def __iter__(self):
++        return iter(self._filas)
++
++    def scalar(self):
++        return self._escalar
++
++    def scalar_one(self):
++        return self._escalar
++
++
++class BD:
++    def __init__(self):
++        self.estado = {
++            "usuarios": {},      # id_usuario -> {rol, estado, correo}
++            "perfiles": {},      # id_usuario -> id_perfil
++            "sesiones": {},      # token_hash -> {id_usuario, revocada, expirada}
++            "archivos": [],      # {id_perfil, tipo, nombre, ruta}
++            "siguiente": 100,
++        }
++        self.bloqueos = {}
++        self.bloqueo_global = threading.Lock()
++        self.fallar_insert_archivo_n = None   # simula error de BD en el n-ésimo INSERT
++        self.inserts_archivo = 0
++        self.locks_for_update = 0
++
++    def nuevo_id(self):
++        self.estado["siguiente"] += 1
++        return self.estado["siguiente"]
++
++    def crear_usuario(self, rol="profesional", estado="activo"):
++        uid = self.nuevo_id()
++        self.estado["usuarios"][uid] = {"rol": rol, "estado": estado, "correo": f"u{uid}@prueba.cl"}
++        if rol == "profesional":
++            self.estado["perfiles"][uid] = self.nuevo_id()
++        return uid
++
++    def crear_token(self, uid, revocada=False, expirada=False):
++        token = f"token-{uid}-{self.nuevo_id()}"
++        h = hashlib.sha256(token.encode()).hexdigest()
++        self.estado["sesiones"][h] = {"id_usuario": uid, "revocada": revocada, "expirada": expirada}
++        return token
++
++    def archivos_de(self, id_perfil, tipo=None):
++        return [a for a in self.estado["archivos"]
++                if a["id_perfil"] == id_perfil and (tipo is None or a["tipo"] == tipo)]
++
++    # Motor ------------------------------------------------------------------
++    def connect(self):
++        return Conexion(self, transaccion=False)
++
++    def begin(self):
++        return Conexion(self, transaccion=True)
++
++
++class Conexion:
++    def __init__(self, bd, transaccion):
++        self.bd = bd
++        self.transaccion = transaccion
++        self.bloqueo = None
++
++    def __enter__(self):
++        self.deshacer = []   # ROLLBACK: solo deshace los cambios de esta transacción
++        return self
++
++    def __exit__(self, tipo, valor, tb):
++        if self.transaccion and tipo is not None:
++            for accion in reversed(self.deshacer):
++                accion()
++        if self.bloqueo is not None:
++            self.bloqueo.release()
++        return False
++
++    def execute(self, sql, p=None):
++        p = p or {}
++        s = " ".join(str(sql).split())
++        e = self.bd.estado
++
++        if "FROM sesiones s" in s:
++            ses = e["sesiones"].get(p["token_hash"])
++            if not ses or ses["revocada"] or ses["expirada"]:
++                return Resultado([])
++            u = e["usuarios"][ses["id_usuario"]]
++            return Resultado([{
++                "id_usuario": ses["id_usuario"], "rol": u["rol"], "estado": u["estado"],
++                "id_perfil_profesional": e["perfiles"].get(ses["id_usuario"]),
++            }])
++
++        if s.startswith("INSERT INTO sesiones"):
++            e["sesiones"][p["token_hash"]] = {"id_usuario": p["id_usuario"], "revocada": False, "expirada": False}
++            self.deshacer.append(lambda h=p["token_hash"]: e["sesiones"].pop(h, None))
++            return Resultado()
++
++        if s.startswith("UPDATE sesiones"):
++            if p["token_hash"] in e["sesiones"]:
++                e["sesiones"][p["token_hash"]]["revocada"] = True
++            return Resultado()
++
++        if "FOR UPDATE" in s:
++            assert self.transaccion, "FOR UPDATE fuera de transacción"
++            self.bd.locks_for_update += 1
++            with self.bd.bloqueo_global:
++                lock = self.bd.bloqueos.setdefault(p["id_perfil"], threading.Lock())
++            lock.acquire()
++            self.bloqueo = lock
++            return Resultado([{"id_perfil_profesional": p["id_perfil"]}])
++
++        if s.startswith("SELECT tipo_archivo, COUNT(*)"):
++            conteo = {}
++            for a in self.bd.archivos_de(p["id_perfil"]):
++                if a["tipo"] in (p["comprobante"], p["foto"]):
++                    conteo[a["tipo"]] = conteo.get(a["tipo"], 0) + 1
++            time.sleep(0.05)   # ensancha la ventana de carrera en la prueba de concurrencia
++            return Resultado([{"tipo_archivo": t, "cantidad": n} for t, n in conteo.items()])
++
++        if s.startswith("INSERT INTO archivos_profesional"):
++            assert self.transaccion
++            self.bd.inserts_archivo += 1
++            if self.bd.fallar_insert_archivo_n == self.bd.inserts_archivo:
++                raise RuntimeError("fallo simulado de MariaDB")
++            fila = {"id_perfil": p["id_perfil"], "tipo": p["tipo"],
++                    "nombre": p["nombre"], "ruta": p["ruta"]}
++            e["archivos"].append(fila)
++            self.deshacer.append(lambda f=fila: e["archivos"].remove(f))
++            return Resultado()
++
++        # Registro de profesional
++        if s.startswith("INSERT INTO usuarios"):
++            uid = self.bd.nuevo_id()
++            e["usuarios"][uid] = {"rol": "profesional", "estado": "activo", "correo": p["correo"]}
++            self.deshacer.append(lambda u=uid: e["usuarios"].pop(u, None))
++            return Resultado(lastrowid=uid)
++        if s.startswith("INSERT INTO perfiles_profesional"):
++            pid = self.bd.nuevo_id()
++            e["perfiles"][p["id_usuario"]] = pid
++            self.deshacer.append(lambda u=p["id_usuario"]: e["perfiles"].pop(u, None))
++            return Resultado(lastrowid=pid)
++        if s.startswith("INSERT INTO verificaciones_profesional") or s.startswith("INSERT INTO direcciones"):
++            return Resultado()
++
++        raise AssertionError(f"Consulta no prevista en la prueba: {s[:120]}")
++
++
++# ---------------------------------------------------------------------------
++# Carga de main.py en una carpeta temporal (para no crear uploads/ en el repo)
++# ---------------------------------------------------------------------------
++
++@pytest.fixture
++def entorno():
++    tmp = Path(tempfile.mkdtemp(prefix="vecired_prueba_"))
++    shutil.copy(REPO / "backend" / "main.py", tmp / "main.py")
++    bd = BD()
++    modulo_bd = types.ModuleType("database")
++    modulo_bd.engine = bd
++    sys.modules["database"] = modulo_bd
++    spec = importlib.util.spec_from_file_location("main_prueba", tmp / "main.py")
++    main = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(main)
++    yield main, bd, tmp / "uploads" / "profesionales"
++    shutil.rmtree(tmp, ignore_errors=True)
++
++
++class Archivo:
++    def __init__(self, nombre, contenido):
++        self.filename = nombre
++        self._c = contenido
++
++    async def read(self, n=-1):
++        return self._c if n < 0 else self._c[:n]
++
++
++def subir(main, id_usuario, token=None, comprobante=None, fotos=None, cabecera=None):
++    auth = cabecera if cabecera is not None else (f"Bearer {token}" if token else None)
++    return asyncio.run(main.subir_archivos_profesional(
++        id_usuario=id_usuario, comprobante=comprobante,
++        fotos_trabajos=fotos or [], authorization=auth))
++
++
++def espera_error(main, codigo, *a, **k):
++    with pytest.raises(main.HTTPException) as e:
++        subir(main, *a, **k)
++    assert e.value.status_code == codigo, e.value.detail
++    return e.value
++
++
++def nada_guardado(bd, carpeta, id_perfil=None):
++    if id_perfil is None:
++        assert bd.estado["archivos"] == []
++    else:
++        assert bd.archivos_de(id_perfil) == []
++    assert list(carpeta.glob("*")) == []
++
++
++# ---------------------------------------------------------------------------
++# Pruebas
++# ---------------------------------------------------------------------------
++
++def test_01_sin_token(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 401, a, fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_02_token_inventado(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 401, a, token="abc123", fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++@pytest.mark.parametrize("cabecera", ["Token {t}", "Bearer ", "Bearer", "{t}"])
++def test_03_cabecera_mal_formada(entorno, cabecera):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    t = bd.crear_token(a)
++    espera_error(main, 401, a, cabecera=cabecera.format(t=t), fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_04_a_sube_al_perfil_de_b(entorno):
++    main, bd, carpeta = entorno
++    a, b = bd.crear_usuario(), bd.crear_usuario()
++    ta = bd.crear_token(a)
++    err = espera_error(main, 403, b, token=ta, fotos=[Archivo("f.png", PNG)])
++    assert "otro perfil" in err.detail
++    nada_guardado(bd, carpeta)
++
++
++def test_05_id_inexistente(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 403, 999999, token=bd.crear_token(a), fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_06_vecino(entorno):
++    main, bd, carpeta = entorno
++    v = bd.crear_usuario(rol="vecino")
++    a = bd.crear_usuario()
++    tv = bd.crear_token(v)
++    espera_error(main, 403, v, token=tv, fotos=[Archivo("f.png", PNG)])
++    espera_error(main, 403, a, token=tv, fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_07_token_revocado_y_expirado(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 401, a, token=bd.crear_token(a, revocada=True), fotos=[Archivo("f.png", PNG)])
++    espera_error(main, 401, a, token=bd.crear_token(a, expirada=True), fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_07b_logout_revoca(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    t = bd.crear_token(a)
++    main.cerrar_sesion(authorization=f"Bearer {t}")
++    espera_error(main, 401, a, token=t, fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_08_cuenta_bloqueada(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario(estado="bloqueado")
++    espera_error(main, 403, a, token=bd.crear_token(a), fotos=[Archivo("f.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_09_a_sube_a_su_perfil(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    pa = bd.estado["perfiles"][a]
++    r = subir(main, a, token=bd.crear_token(a),
++              comprobante=Archivo("titulo.pdf", PDF),
++              fotos=[Archivo("f1.png", PNG), Archivo("f2.jpg", JPG)])
++    assert r["cantidad"] == 3
++    assert len(bd.archivos_de(pa, "certificado")) == 1
++    assert len(bd.archivos_de(pa, "fotografia_trabajo")) == 2
++    assert len(list(carpeta.glob("*"))) == 3
++    for fila in bd.archivos_de(pa):
++        assert (carpeta.parent.parent / fila["ruta"]).is_file()
++        # El lector público existente acepta las rutas que genera la subida
++        if fila["tipo"] == "fotografia_trabajo":
++            assert main.RUTA_FOTO_PERFIL.match(fila["ruta"])
++
++
++def test_09b_subida_correcta_no_toca_otro_perfil(entorno):
++    main, bd, carpeta = entorno
++    a, b = bd.crear_usuario(), bd.crear_usuario()
++    subir(main, a, token=bd.crear_token(a), fotos=[Archivo("f.png", PNG)])
++    assert bd.archivos_de(bd.estado["perfiles"][b]) == []
++
++
++@pytest.mark.parametrize("nombre,contenido", [
++    ("falsa.png", b"esto es texto, no una imagen"),
++    ("falsa.jpg", PNG),
++    ("falso.pdf", PNG),
++])
++def test_11_contenido_no_coincide(entorno, nombre, contenido):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    t = bd.crear_token(a)
++    if nombre.endswith(".pdf"):
++        err = espera_error(main, 400, a, token=t, comprobante=Archivo(nombre, contenido))
++    else:
++        err = espera_error(main, 400, a, token=t, fotos=[Archivo(nombre, contenido)])
++    assert "no coincide" in err.detail
++    nada_guardado(bd, carpeta)
++
++
++def test_11b_un_archivo_malo_anula_todo_el_envio(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 400, a, token=bd.crear_token(a),
++                 fotos=[Archivo("ok.png", PNG), Archivo("mala.png", b"texto")])
++    nada_guardado(bd, carpeta)
++
++
++@pytest.mark.parametrize("nombre", ["virus.exe", "anim.gif", "sin_extension", "foto.pdf"])
++def test_12_tipo_no_permitido_en_fotos(entorno, nombre):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 400, a, token=bd.crear_token(a), fotos=[Archivo(nombre, PDF)])
++    nada_guardado(bd, carpeta)
++
++
++def test_13_archivo_grande_y_vacio(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    t = bd.crear_token(a)
++    grande = PNG + b"\x00" * (5 * 1024 * 1024)
++    espera_error(main, 400, a, token=t, fotos=[Archivo("g.png", grande)])
++    espera_error(main, 400, a, token=t, fotos=[Archivo("v.png", b"")])
++    nada_guardado(bd, carpeta)
++
++
++def test_14_mas_de_6_por_envio(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    espera_error(main, 400, a, token=bd.crear_token(a),
++                 fotos=[Archivo(f"f{i}.png", PNG) for i in range(7)])
++    nada_guardado(bd, carpeta)
++
++
++def test_15_limite_total_12_fotos(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    pa = bd.estado["perfiles"][a]
++    t = bd.crear_token(a)
++    subir(main, a, token=t, fotos=[Archivo(f"a{i}.png", PNG) for i in range(6)])
++    subir(main, a, token=t, fotos=[Archivo(f"b{i}.png", PNG) for i in range(6)])
++    assert len(bd.archivos_de(pa, "fotografia_trabajo")) == 12
++    err = espera_error(main, 400, a, token=t, fotos=[Archivo("c.png", PNG)])
++    assert "12" in err.detail
++    assert len(bd.archivos_de(pa, "fotografia_trabajo")) == 12
++    assert len(list(carpeta.glob("*"))) == 12
++
++
++def test_15b_limite_total_3_comprobantes(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    pa = bd.estado["perfiles"][a]
++    t = bd.crear_token(a)
++    for i in range(3):
++        subir(main, a, token=t, comprobante=Archivo(f"c{i}.pdf", PDF))
++    err = espera_error(main, 400, a, token=t, comprobante=Archivo("c4.pdf", PDF))
++    assert "3" in err.detail
++    assert len(bd.archivos_de(pa, "certificado")) == 3
++
++
++def test_15c_limite_rechaza_sin_escribir_parcialmente(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    pa = bd.estado["perfiles"][a]
++    t = bd.crear_token(a)
++    subir(main, a, token=t, fotos=[Archivo(f"a{i}.png", PNG) for i in range(6)])
++    subir(main, a, token=t, fotos=[Archivo(f"b{i}.png", PNG) for i in range(4)])
++    # 10 existentes + 3 nuevas = 13 > 12: se rechaza el envío completo
++    espera_error(main, 400, a, token=t, fotos=[Archivo(f"c{i}.png", PNG) for i in range(3)])
++    assert len(bd.archivos_de(pa, "fotografia_trabajo")) == 10
++    assert len(list(carpeta.glob("*"))) == 10
++
++
++def test_16_subidas_simultaneas_no_superan_el_limite(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    pa = bd.estado["perfiles"][a]
++    t = bd.crear_token(a)
++    subir(main, a, token=t, fotos=[Archivo(f"a{i}.png", PNG) for i in range(6)])
++
++    async def dos_a_la_vez():
++        envio = lambda p: main.subir_archivos_profesional(
++            id_usuario=a, comprobante=None, authorization=f"Bearer {t}",
++            fotos_trabajos=[Archivo(f"{p}{i}.png", PNG) for i in range(4)])
++        return await asyncio.gather(envio("x"), envio("y"), return_exceptions=True)
++
++    resultados = asyncio.run(dos_a_la_vez())
++    ok = [r for r in resultados if isinstance(r, dict)]
++    errores = [r for r in resultados if isinstance(r, main.HTTPException)]
++    assert len(ok) == 1 and len(errores) == 1 and errores[0].status_code == 400
++    assert len(bd.archivos_de(pa, "fotografia_trabajo")) == 10
++    assert len(list(carpeta.glob("*"))) == 10
++
++
++def test_16b_fallo_de_bd_borra_archivos_escritos(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    bd.fallar_insert_archivo_n = 2
++    espera_error(main, 500, a, token=bd.crear_token(a),
++                 fotos=[Archivo("f1.png", PNG), Archivo("f2.png", PNG)])
++    nada_guardado(bd, carpeta)
++
++
++def test_17_registro_profesional_devuelve_token_que_sirve_para_subir(entorno):
++    main, bd, carpeta = entorno
++    datos = main.RegistroProfesional(
++        nombre="Prueba Uno", correo="prueba.uno@ejemplo.cl", telefono="+56 9 1111 2222",
++        password="clave-de-prueba", direccion="Calle 1", barrio="Centro",
++        tipo_profesional="certificado", especialidad="Gasfitería", rut="11.111.111-1")
++    r = main.registrar_profesional(datos)
++    assert isinstance(r["token"], str) and len(r["token"]) >= 40
++    h = hashlib.sha256(r["token"].encode()).hexdigest()
++    assert bd.estado["sesiones"][h]["id_usuario"] == r["id_usuario"]
++
++    sub = subir(main, r["id_usuario"], token=r["token"],
++                comprobante=Archivo("cert.pdf", PDF), fotos=[Archivo("f.png", PNG)])
++    assert sub["cantidad"] == 2
++
++    # El token del registro no sirve para el perfil de otra persona
++    otro = bd.crear_usuario()
++    espera_error(main, 403, otro, token=r["token"], fotos=[Archivo("f.png", PNG)])
++
++
++def test_17b_registro_revierte_si_falla_la_sesion(entorno, monkeypatch):
++    main, bd, carpeta = entorno
++
++    def falla(*a, **k):
++        raise RuntimeError("fallo simulado al crear la sesión")
++
++    monkeypatch.setattr(main, "crear_sesion", falla)
++    datos = main.RegistroProfesional(
++        nombre="Prueba Dos", correo="prueba.dos@ejemplo.cl", telefono="+56 9 3333 4444",
++        password="clave-de-prueba", direccion="Calle 2", barrio="Centro",
++        tipo_profesional="experiencia", especialidad="Pintura", rut="22.222.222-2")
++    usuarios_antes = dict(bd.estado["usuarios"])
++    with pytest.raises(main.HTTPException) as e:
++        main.registrar_profesional(datos)
++    assert e.value.status_code == 500
++    assert bd.estado["usuarios"] == usuarios_antes     # ROLLBACK: no quedó usuario a medias
++
++
++def test_19_crear_sesion_sin_conexion_sigue_funcionando(entorno):
++    main, bd, carpeta = entorno
++    a = bd.crear_usuario()
++    t = main.crear_sesion(a)
++    assert main.profesional_desde_token(f"Bearer {t}")["id_usuario"] == a
