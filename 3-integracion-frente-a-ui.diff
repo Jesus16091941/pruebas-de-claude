@@ -1,0 +1,3164 @@
+diff --git a/backend/main.py b/backend/main.py
+index d6aaf04..1f53b2f 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -1,14 +1,18 @@
+ import hashlib
+ import os
++import re
+ import secrets
++import unicodedata
+ import uuid
+ 
+ from pathlib import Path
+-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
++from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, Response
+ from fastapi.middleware.cors import CORSMiddleware
+-from pydantic import BaseModel, Field
++from fastapi.responses import FileResponse
++from pydantic import BaseModel, ConfigDict, Field, field_validator
+ from sqlalchemy import text
+ from sqlalchemy.exc import IntegrityError
++from starlette.concurrency import run_in_threadpool
+ 
+ from database import engine
+ 
+@@ -23,6 +27,13 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+ 
+ MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
+ 
++# Límites de archivos por perfil profesional
++TIPO_COMPROBANTE = "certificado"
++TIPO_FOTO_TRABAJO = "fotografia_trabajo"
++MAX_FOTOS_POR_ENVIO = 6
++MAX_FOTOS_TRABAJO_TOTAL = 12
++MAX_COMPROBANTES_TOTAL = 3
++
+ # Orígenes permitidos, separados por comas. Configurable con CORS_ORIGINS.
+ CORS_ORIGINS = [
+     origen.strip()
+@@ -94,6 +105,167 @@ class InicioSesion(BaseModel):
+     password: str = Field(min_length=1, max_length=128)
+ 
+ 
++RADIOS_COBERTURA = (3, 5, 8, 10)
++TARIFA_MAXIMA = 5_000_000
++MAX_ETIQUETAS = 15
++
++
++class PrivacidadPerfil(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    mostrar_whatsapp: bool = False
++    ocultar_correo: bool = True
++
++
++class NotificacionesPerfil(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    alertas_urgencia: bool = False
++
++
++def clave_etiqueta(etiqueta: str) -> str:
++    # La columna usa utf8mb4_uca1400_ai_ci: ignora mayúsculas y tildes.
++    descompuesta = unicodedata.normalize("NFKD", etiqueta)
++    sin_tildes = "".join(c for c in descompuesta if not unicodedata.combining(c))
++    return sin_tildes.casefold()
++
++
++class ActualizarPerfilProfesional(BaseModel):
++    # Rechaza campos protegidos (nombre legal, RUT, estado de verificación, etc.).
++    model_config = ConfigDict(extra="forbid")
++
++    nombre_publico: str = Field(min_length=1, max_length=100)
++    # La especialidad verificada no se edita desde INT-08; se acepta y se ignora.
++    especialidad: str | None = Field(default=None, max_length=100)
++    descripcion: str = Field(default="", max_length=600)
++    tarifa_visita: int | None = Field(default=None, ge=1, le=TARIFA_MAXIMA)
++    tarifa_urgencia: int | None = Field(default=None, ge=1, le=TARIFA_MAXIMA)
++    radio_cobertura_km: int | None = None
++    etiquetas: list[str] = Field(default_factory=list, max_length=MAX_ETIQUETAS)
++    privacidad: PrivacidadPerfil = Field(default_factory=PrivacidadPerfil)
++    notificaciones: NotificacionesPerfil = Field(default_factory=NotificacionesPerfil)
++
++    @field_validator("nombre_publico")
++    @classmethod
++    def validar_nombre_publico(cls, valor: str) -> str:
++        valor = valor.strip()
++        if not valor:
++            raise ValueError("El nombre comercial no puede estar vacío")
++        return valor
++
++    @field_validator("descripcion")
++    @classmethod
++    def limpiar_descripcion(cls, valor: str) -> str:
++        return valor.strip()
++
++    @field_validator("radio_cobertura_km")
++    @classmethod
++    def validar_radio(cls, valor: int | None) -> int | None:
++        if valor is not None and valor not in RADIOS_COBERTURA:
++            raise ValueError("El radio de cobertura debe ser 3, 5, 8 o 10 km")
++        return valor
++
++    @field_validator("etiquetas")
++    @classmethod
++    def validar_etiquetas(cls, valores: list[str]) -> list[str]:
++        limpias = []
++        vistas = set()
++        for valor in valores:
++            etiqueta = " ".join(str(valor).split())
++            if not etiqueta:
++                continue
++            if len(etiqueta) > 40:
++                raise ValueError("Cada especialidad puede tener hasta 40 caracteres")
++            clave = clave_etiqueta(etiqueta)
++            if clave in vistas:
++                continue
++            vistas.add(clave)
++            limpias.append(etiqueta)
++        return limpias
++
++
++# ------------------------------------------
++# Tokens de sesión (en Railway solo se guarda el hash SHA-256)
++# ------------------------------------------
++
++DURACION_SESION_DIAS = 7
++
++
++def hash_token(token: str) -> str:
++    return hashlib.sha256(token.encode("utf-8")).hexdigest()
++
++
++def token_desde_cabecera(authorization: str | None) -> str | None:
++    if not authorization:
++        return None
++    esquema, _, token = authorization.partition(" ")
++    token = token.strip()
++    if esquema.lower() != "bearer" or not token or len(token) > 256:
++        return None
++    return token
++
++
++def crear_sesion(id_usuario: int, conexion=None) -> str:
++    # Con `conexion`, la sesión se crea dentro de esa transacción (p. ej. el
++    # registro): si algo falla después, el token tampoco queda guardado.
++    token = secrets.token_urlsafe(32)
++    consulta = text("""
++        INSERT INTO sesiones (id_usuario, token_hash, fecha_expiracion)
++        VALUES (
++            :id_usuario,
++            :token_hash,
++            DATE_ADD(NOW(), INTERVAL :dias DAY)
++        )
++    """)
++    parametros = {
++        "id_usuario": id_usuario,
++        "token_hash": hash_token(token),
++        "dias": DURACION_SESION_DIAS
++    }
++
++    if conexion is not None:
++        conexion.execute(consulta, parametros)
++    else:
++        with engine.begin() as nueva_conexion:
++            nueva_conexion.execute(consulta, parametros)
++
++    return token
++
++
++def profesional_desde_token(authorization: str | None) -> dict:
++    token = token_desde_cabecera(authorization)
++    if not token:
++        raise HTTPException(status_code=401, detail="Sesión no válida")
++
++    with engine.connect() as conexion:
++        sesion = conexion.execute(
++            text("""
++                SELECT
++                    u.id_usuario,
++                    u.rol,
++                    u.estado,
++                    pp.id_perfil_profesional
++                FROM sesiones s
++                JOIN usuarios u ON u.id_usuario = s.id_usuario
++                LEFT JOIN perfiles_profesional pp ON pp.id_usuario = u.id_usuario
++                WHERE s.token_hash = :token_hash
++                    AND s.fecha_revocacion IS NULL
++                    AND s.fecha_expiracion > NOW()
++                LIMIT 1
++            """),
++            {"token_hash": hash_token(token)}
++        ).mappings().first()
++
++    if not sesion:
++        raise HTTPException(status_code=401, detail="Sesión no válida o expirada")
++    if sesion["estado"] == "bloqueado":
++        raise HTTPException(status_code=403, detail="La cuenta está bloqueada")
++    if sesion["rol"] != "profesional" or sesion["id_perfil_profesional"] is None:
++        raise HTTPException(status_code=403, detail="Solo disponible para cuentas profesionales")
++
++    return dict(sesion)
++
++
+ # ------------------------------------------
+ # Protección de contraseñas
+ # ------------------------------------------
+@@ -413,8 +585,13 @@ def registrar_profesional(datos: RegistroProfesional):
+                 }
+             )
+ 
++            # 5. Crear la sesión en la misma transacción: el token permite
++            # subir los archivos del registro a este perfil y a ningún otro.
++            token = crear_sesion(id_usuario, conexion)
++
+         return {
+             "mensaje": "Profesional registrado correctamente",
++            "token": token,
+             "id_usuario": id_usuario,
+             "nombre": datos.nombre,
+             "correo": datos.correo.strip().lower(),
+@@ -441,50 +618,47 @@ def registrar_profesional(datos: RegistroProfesional):
+ async def subir_archivos_profesional(
+     id_usuario: int,
+     comprobante: UploadFile | None = File(default=None),
+-    fotos_trabajos: list[UploadFile] = File(default=[])
++    fotos_trabajos: list[UploadFile] = File(default=[]),
++    authorization: str | None = Header(default=None)
+ ):
+-    archivos_guardados = []
++    # 1. Autenticación y propiedad, antes de tocar el disco o la base de datos.
++    #    401: sin token, token inválido, revocado o expirado.
++    #    403: cuenta bloqueada, cuenta no profesional o perfil de otra persona.
++    #    El perfil sale del token, nunca de la URL.
++    sesion = await run_in_threadpool(profesional_desde_token, authorization)
+ 
+-    try:
+-        # 1. Buscar el perfil profesional
+-        with engine.connect() as conexion:
+-            perfil = conexion.execute(
+-                text("""
+-                    SELECT id_perfil_profesional
+-                    FROM perfiles_profesional
+-                    WHERE id_usuario = :id_usuario
+-                """),
+-                {"id_usuario": id_usuario}
+-            ).mappings().first()
++    if sesion["id_usuario"] != id_usuario:
++        raise HTTPException(
++            status_code=403,
++            detail="No puedes subir archivos a otro perfil"
++        )
+ 
+-        if not perfil:
+-            raise HTTPException(
+-                status_code=404,
+-                detail="No se encontró el perfil profesional"
+-            )
++    id_perfil = sesion["id_perfil_profesional"]
++    archivos_guardados = []
+ 
+-        # 2. Comprobar cantidad de fotografías
+-        if len(fotos_trabajos) > 6:
++    try:
++        # 2. Comprobar cantidad de fotografías por envío
++        if len(fotos_trabajos) > MAX_FOTOS_POR_ENVIO:
+             raise HTTPException(
+                 status_code=400,
+-                detail="Solo se permiten 6 fotografías"
++                detail=f"Solo se permiten {MAX_FOTOS_POR_ENVIO} fotografías por envío"
+             )
+ 
+         archivos = []
+ 
+         if comprobante:
+-            archivos.append((comprobante, "certificado"))
++            archivos.append((comprobante, TIPO_COMPROBANTE))
+ 
+         for foto in fotos_trabajos:
+-            archivos.append((foto, "fotografia_trabajo"))
++            archivos.append((foto, TIPO_FOTO_TRABAJO))
+ 
+-        registros = []
++        # 3. Validar todos los archivos en memoria (nada se escribe todavía)
++        validados = []
+ 
+-        # 3. Validar y guardar archivos
+         for archivo, tipo in archivos:
+             extension = Path(archivo.filename or "").suffix.lower()
+ 
+-            if tipo == "certificado":
++            if tipo == TIPO_COMPROBANTE:
+                 extensiones = [".pdf", ".jpg", ".jpeg", ".png"]
+             else:
+                 extensiones = [".jpg", ".jpeg", ".png"]
+@@ -509,46 +683,30 @@ async def subir_archivos_profesional(
+                     detail="No se permiten archivos vacíos"
+                 )
+ 
+-            nombre_guardado = f"{uuid.uuid4().hex}{extension}"
+-            ruta_archivo = UPLOAD_DIR / nombre_guardado
+-
+-            with open(ruta_archivo, "wb") as destino:
+-                destino.write(contenido)
+-
+-            archivos_guardados.append(ruta_archivo)
+-
+-            registros.append({
+-                "tipo": tipo,
+-                "nombre": archivo.filename,
+-                "ruta": f"uploads/profesionales/{nombre_guardado}"
+-            })
+-
+-        # 4. Registrar los archivos en MariaDB
+-        with engine.begin() as conexion:
+-            for registro in registros:
+-                conexion.execute(
+-                    text("""
+-                        INSERT INTO archivos_profesional (
+-                            id_perfil_profesional,
+-                            tipo_archivo,
+-                            nombre_archivo,
+-                            ruta_archivo
+-                        )
+-                        VALUES (
+-                            :id_perfil,
+-                            :tipo,
+-                            :nombre,
+-                            :ruta
+-                        )
+-                    """),
+-                    {
+-                        "id_perfil": perfil["id_perfil_profesional"],
+-                        "tipo": registro["tipo"],
+-                        "nombre": registro["nombre"],
+-                        "ruta": registro["ruta"]
+-                    }
++            # El contenido real debe coincidir con la extensión declarada.
++            if not contenido.startswith(FIRMAS_SUBIDA[extension]):
++                raise HTTPException(
++                    status_code=400,
++                    detail="El contenido del archivo no coincide con su formato"
+                 )
+ 
++            validados.append((archivo.filename, tipo, extension, contenido))
++
++        nuevos_por_tipo = {TIPO_COMPROBANTE: 0, TIPO_FOTO_TRABAJO: 0}
++        for _, tipo, _, _ in validados:
++            nuevos_por_tipo[tipo] += 1
++
++        # 4. Comprobar límites, guardar en disco y registrar en MariaDB, todo
++        #    dentro de una transacción. FOR UPDATE bloquea la fila del perfil
++        #    para que dos envíos simultáneos no superen el límite total.
++        registros = await run_in_threadpool(
++            guardar_archivos_profesional,
++            id_perfil,
++            validados,
++            nuevos_por_tipo,
++            archivos_guardados
++        )
++
+         return {
+             "mensaje": "Archivos guardados correctamente",
+             "cantidad": len(registros),
+@@ -572,6 +730,108 @@ async def subir_archivos_profesional(
+         ) from error
+ 
+ 
++def guardar_archivos_profesional(
++    id_perfil: int,
++    validados: list,
++    nuevos_por_tipo: dict,
++    archivos_guardados: list
++) -> list[dict]:
++    # Si cualquier paso falla, la transacción se revierte y quien llama borra
++    # los archivos ya escritos (`archivos_guardados`).
++    registros = []
++
++    with engine.begin() as conexion:
++        conexion.execute(
++            text("""
++                SELECT id_perfil_profesional
++                FROM perfiles_profesional
++                WHERE id_perfil_profesional = :id_perfil
++                FOR UPDATE
++            """),
++            {"id_perfil": id_perfil}
++        )
++
++        existentes = {
++            fila["tipo_archivo"]: fila["cantidad"]
++            for fila in conexion.execute(
++                text("""
++                    SELECT tipo_archivo, COUNT(*) AS cantidad
++                    FROM archivos_profesional
++                    WHERE id_perfil_profesional = :id_perfil
++                        AND tipo_archivo IN (:comprobante, :foto)
++                    GROUP BY tipo_archivo
++                """),
++                {
++                    "id_perfil": id_perfil,
++                    "comprobante": TIPO_COMPROBANTE,
++                    "foto": TIPO_FOTO_TRABAJO
++                }
++            ).mappings()
++        }
++
++        total_fotos = existentes.get(TIPO_FOTO_TRABAJO, 0) + nuevos_por_tipo[TIPO_FOTO_TRABAJO]
++        if total_fotos > MAX_FOTOS_TRABAJO_TOTAL:
++            raise HTTPException(
++                status_code=400,
++                detail=(
++                    f"Cada perfil puede tener como máximo {MAX_FOTOS_TRABAJO_TOTAL} "
++                    "fotografías de trabajos"
++                )
++            )
++
++        total_comprobantes = existentes.get(TIPO_COMPROBANTE, 0) + nuevos_por_tipo[TIPO_COMPROBANTE]
++        if total_comprobantes > MAX_COMPROBANTES_TOTAL:
++            raise HTTPException(
++                status_code=400,
++                detail=(
++                    f"Cada perfil puede tener como máximo {MAX_COMPROBANTES_TOTAL} "
++                    "comprobantes"
++                )
++            )
++
++        for nombre_original, tipo, extension, contenido in validados:
++            nombre_guardado = f"{uuid.uuid4().hex}{extension}"
++            ruta_archivo = UPLOAD_DIR / nombre_guardado
++
++            with open(ruta_archivo, "wb") as destino:
++                destino.write(contenido)
++
++            archivos_guardados.append(ruta_archivo)
++
++            registro = {
++                "tipo": tipo,
++                "nombre": nombre_original,
++                "ruta": f"uploads/profesionales/{nombre_guardado}"
++            }
++
++            conexion.execute(
++                text("""
++                    INSERT INTO archivos_profesional (
++                        id_perfil_profesional,
++                        tipo_archivo,
++                        nombre_archivo,
++                        ruta_archivo
++                    )
++                    VALUES (
++                        :id_perfil,
++                        :tipo,
++                        :nombre,
++                        :ruta
++                    )
++                """),
++                {
++                    "id_perfil": id_perfil,
++                    "tipo": registro["tipo"],
++                    "nombre": registro["nombre"],
++                    "ruta": registro["ruta"]
++                }
++            )
++
++            registros.append(registro)
++
++    return registros
++
++
+ @app.post("/login")
+ def iniciar_sesion(datos: InicioSesion):
+ 
+@@ -649,7 +909,10 @@ def iniciar_sesion(datos: InicioSesion):
+             else "vecino"
+         )
+ 
++        token = crear_sesion(usuario["id_usuario"])
++
+         return {
++            "token": token,
+             "id": usuario["id_usuario"],
+             "nombre": usuario["nombre"],
+             "correo": usuario["correo"],
+@@ -682,3 +945,508 @@ def iniciar_sesion(datos: InicioSesion):
+             status_code=500,
+             detail="No se pudo completar el inicio de sesión"
+         ) from error
++
++
++# ------------------------------------------
++# Cerrar sesión: revoca el token en Railway
++# ------------------------------------------
++
++@app.post("/logout", status_code=204)
++def cerrar_sesion(authorization: str | None = Header(default=None)):
++    token = token_desde_cabecera(authorization)
++
++    if token:
++        try:
++            with engine.begin() as conexion:
++                conexion.execute(
++                    text("""
++                        UPDATE sesiones
++                        SET fecha_revocacion = NOW()
++                        WHERE token_hash = :token_hash
++                            AND fecha_revocacion IS NULL
++                    """),
++                    {"token_hash": hash_token(token)}
++                )
++        except Exception as error:
++            print(f"ERROR AL CERRAR SESIÓN: {error}")
++            raise HTTPException(
++                status_code=500,
++                detail="No se pudo cerrar la sesión"
++            ) from error
++
++    return Response(status_code=204)
++
++
++# ------------------------------------------
++# INT-08: perfil del profesional autenticado
++# ------------------------------------------
++
++def leer_perfil_profesional(conexion, id_usuario: int, id_perfil: int) -> dict:
++    perfil = conexion.execute(
++        text("""
++            SELECT
++                u.nombre,
++                pp.nombre_publico,
++                pp.especialidad,
++                pp.descripcion,
++                pp.tarifa_visita,
++                pp.tarifa_urgencia,
++                pp.radio_cobertura_km,
++                pp.estado_verificacion,
++                d.barrio,
++                COALESCE(pr.mostrar_whatsapp, 0) AS mostrar_whatsapp,
++                COALESCE(pr.ocultar_correo, 1) AS ocultar_correo,
++                COALESCE(n.alertas_urgencia, 0) AS alertas_urgencia
++            FROM perfiles_profesional pp
++            JOIN usuarios u ON u.id_usuario = pp.id_usuario
++            LEFT JOIN direcciones d
++                ON d.id_usuario = u.id_usuario
++                AND d.es_principal = 1
++            LEFT JOIN privacidad_profesional pr
++                ON pr.id_perfil_profesional = pp.id_perfil_profesional
++            LEFT JOIN notificaciones_profesional n
++                ON n.id_perfil_profesional = pp.id_perfil_profesional
++            WHERE pp.id_perfil_profesional = :id_perfil
++                AND pp.id_usuario = :id_usuario
++            LIMIT 1
++        """),
++        {"id_perfil": id_perfil, "id_usuario": id_usuario}
++    ).mappings().first()
++
++    if not perfil:
++        raise HTTPException(status_code=404, detail="No se encontró el perfil profesional")
++
++    etiquetas = conexion.execute(
++        text("""
++            SELECT etiqueta
++            FROM etiquetas_profesional
++            WHERE id_perfil_profesional = :id_perfil
++            ORDER BY orden, id_etiqueta
++        """),
++        {"id_perfil": id_perfil}
++    ).scalars().all()
++
++    certificaciones = conexion.execute(
++        text("""
++            SELECT nombre, institucion, estado, fecha_vencimiento
++            FROM certificaciones_profesional
++            WHERE id_perfil_profesional = :id_perfil
++            ORDER BY fecha_registro DESC, id_certificacion DESC
++        """),
++        {"id_perfil": id_perfil}
++    ).mappings().all()
++
++    return {
++        "nombre_legal": perfil["nombre"],
++        "nombre_publico": perfil["nombre_publico"] or "",
++        "especialidad": perfil["especialidad"] or "",
++        "descripcion": perfil["descripcion"] or "",
++        "tarifa_visita": perfil["tarifa_visita"],
++        "tarifa_urgencia": perfil["tarifa_urgencia"],
++        "radio_cobertura_km": perfil["radio_cobertura_km"],
++        "estado_verificacion": perfil["estado_verificacion"],
++        "barrio": perfil["barrio"] or "",
++        "etiquetas": list(etiquetas),
++        "certificaciones": [
++            {
++                "nombre": c["nombre"],
++                "institucion": c["institucion"] or "",
++                "estado": c["estado"],
++                "fecha_vencimiento": (
++                    c["fecha_vencimiento"].isoformat()
++                    if c["fecha_vencimiento"] else None
++                )
++            }
++            for c in certificaciones
++        ],
++        "privacidad": {
++            "mostrar_whatsapp": bool(perfil["mostrar_whatsapp"]),
++            "ocultar_correo": bool(perfil["ocultar_correo"])
++        },
++        "notificaciones": {
++            "alertas_urgencia": bool(perfil["alertas_urgencia"])
++        }
++    }
++
++
++@app.get("/profesionales/me/perfil")
++def obtener_mi_perfil(authorization: str | None = Header(default=None)):
++    sesion = profesional_desde_token(authorization)
++
++    try:
++        with engine.connect() as conexion:
++            return leer_perfil_profesional(
++                conexion,
++                sesion["id_usuario"],
++                sesion["id_perfil_profesional"]
++            )
++
++    except HTTPException:
++        raise
++
++    except Exception as error:
++        print(f"ERROR AL LEER PERFIL PROFESIONAL: {error}")
++        raise HTTPException(
++            status_code=500,
++            detail="No se pudo cargar el perfil"
++        ) from error
++
++
++# ------------------------------------------
++# INT-13: perfil público de un profesional
++# ------------------------------------------
++
++ESTADOS_VERIFICADOS = {"verificado", "validado", "aprobado"}
++
++
++def nombre_corto_publico(nombre: str | None) -> str:
++    partes = (nombre or "").split()
++    if not partes:
++        return ""
++    if len(partes) == 1:
++        return partes[0]
++    return f"{partes[0]} {partes[1][0].upper()}."
++
++
++RUTA_FOTO_PERFIL = re.compile(r"^uploads/profesionales/([0-9a-f]{32}\.(?:jpg|jpeg|png))$")
++FIRMAS_IMAGEN = {
++    ".png": (b"\x89PNG\r\n\x1a\n",),
++    ".jpg": (b"\xff\xd8\xff",),
++    ".jpeg": (b"\xff\xd8\xff",),
++}
++# Firmas aceptadas al subir: las imágenes de arriba más PDF para comprobantes.
++FIRMAS_SUBIDA = {**FIRMAS_IMAGEN, ".pdf": (b"%PDF-",)}
++TIPOS_IMAGEN = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
++
++
++MAX_FOTOS_TRABAJO_PUBLICAS = 12
++
++
++def imagen_segura(ruta: str | None) -> Path | None:
++    # Solo se sirve el archivo si la ruta registrada tiene el formato que genera
++    # el backend, queda dentro de UPLOAD_DIR y su contenido es realmente PNG/JPEG.
++    coincidencia = RUTA_FOTO_PERFIL.match(ruta or "")
++    if not coincidencia:
++        return None
++
++    base = UPLOAD_DIR.resolve()
++    archivo = (base / coincidencia.group(1)).resolve()
++    if archivo.parent != base or not archivo.is_file():
++        return None
++    if archivo.stat().st_size > MAX_FILE_SIZE:
++        return None
++
++    with open(archivo, "rb") as origen:
++        cabecera = origen.read(8)
++    if not cabecera.startswith(FIRMAS_IMAGEN[archivo.suffix]):
++        return None
++
++    return archivo
++
++
++def foto_perfil_segura(conexion, id_perfil: int) -> Path | None:
++    ruta = conexion.execute(
++        text("""
++            SELECT ruta_archivo
++            FROM archivos_profesional
++            WHERE id_perfil_profesional = :id_perfil
++                AND tipo_archivo = 'foto_perfil'
++            ORDER BY id_archivo_profesional DESC
++            LIMIT 1
++        """),
++        {"id_perfil": id_perfil}
++    ).scalar()
++
++    return imagen_segura(ruta)
++
++
++def fotos_trabajo_seguras(conexion, id_perfil: int, id_archivo: int | None = None) -> list[tuple[int, Path]]:
++    filas = conexion.execute(
++        text("""
++            SELECT id_archivo_profesional, ruta_archivo
++            FROM archivos_profesional
++            WHERE id_perfil_profesional = :id_perfil
++                AND tipo_archivo = 'fotografia_trabajo'
++                AND (:id_archivo IS NULL OR id_archivo_profesional = :id_archivo)
++            ORDER BY id_archivo_profesional DESC
++            LIMIT :limite
++        """),
++        {"id_perfil": id_perfil, "id_archivo": id_archivo, "limite": MAX_FOTOS_TRABAJO_PUBLICAS}
++    ).mappings().all()
++
++    fotos = []
++    for fila in filas:
++        archivo = imagen_segura(fila["ruta_archivo"])
++        if archivo:
++            fotos.append((fila["id_archivo_profesional"], archivo))
++    return fotos
++
++
++def respuesta_imagen(archivo: Path) -> FileResponse:
++    return FileResponse(
++        archivo,
++        media_type=TIPOS_IMAGEN[archivo.suffix],
++        headers={
++            "Cache-Control": "public, max-age=300",
++            "Content-Disposition": "inline",
++            "X-Content-Type-Options": "nosniff",
++        },
++    )
++
++
++def perfil_publico_base(conexion, id_usuario: int):
++    return conexion.execute(
++        text("""
++            SELECT
++                pp.id_perfil_profesional,
++                u.nombre,
++                u.correo,
++                COALESCE(pr.ocultar_correo, 1) AS ocultar_correo,
++                pp.nombre_publico,
++                pp.especialidad,
++                pp.descripcion,
++                pp.anos_experiencia,
++                pp.tarifa_visita,
++                pp.tarifa_urgencia,
++                pp.radio_cobertura_km,
++                pp.estado_verificacion,
++                d.barrio
++            FROM perfiles_profesional pp
++            JOIN usuarios u ON u.id_usuario = pp.id_usuario
++            LEFT JOIN privacidad_profesional pr
++                ON pr.id_perfil_profesional = pp.id_perfil_profesional
++            LEFT JOIN direcciones d
++                ON d.id_usuario = u.id_usuario
++                AND d.es_principal = 1
++            WHERE pp.id_usuario = :id_usuario
++                AND u.rol = 'profesional'
++                AND u.estado <> 'bloqueado'
++            ORDER BY pp.id_perfil_profesional
++            LIMIT 1
++        """),
++        {"id_usuario": id_usuario}
++    ).mappings().first()
++
++
++@app.get("/profesionales/{id_usuario}/foto")
++def obtener_foto_publica(id_usuario: int):
++    if id_usuario <= 0:
++        raise HTTPException(status_code=404, detail="Foto no disponible")
++
++    try:
++        with engine.connect() as conexion:
++            perfil = perfil_publico_base(conexion, id_usuario)
++            archivo = foto_perfil_segura(conexion, perfil["id_perfil_profesional"]) if perfil else None
++    except Exception as error:
++        print(f"ERROR AL LEER FOTO PÚBLICA: {error}")
++        raise HTTPException(status_code=404, detail="Foto no disponible") from error
++
++    if not archivo:
++        raise HTTPException(status_code=404, detail="Foto no disponible")
++
++    return respuesta_imagen(archivo)
++
++
++@app.get("/profesionales/{id_usuario}/trabajos/{id_archivo}")
++def obtener_foto_trabajo_publica(id_usuario: int, id_archivo: int):
++    if id_usuario <= 0 or id_archivo <= 0:
++        raise HTTPException(status_code=404, detail="Foto no disponible")
++
++    try:
++        with engine.connect() as conexion:
++            perfil = perfil_publico_base(conexion, id_usuario)
++            fotos = fotos_trabajo_seguras(conexion, perfil["id_perfil_profesional"], id_archivo) if perfil else []
++    except Exception as error:
++        print(f"ERROR AL LEER FOTO DE TRABAJO: {error}")
++        raise HTTPException(status_code=404, detail="Foto no disponible") from error
++
++    if not fotos:
++        raise HTTPException(status_code=404, detail="Foto no disponible")
++
++    return respuesta_imagen(fotos[0][1])
++
++
++@app.get("/profesionales/{id_usuario}/perfil-publico")
++def obtener_perfil_publico(id_usuario: int):
++    # Solo datos de vitrina: nunca RUT, teléfono, dirección, nombre legal completo,
++    # números de registro ni rutas de archivos. El correo solo se entrega cuando el
++    # profesional desactivó ocultar_correo en INT-08. mostrar_whatsapp no aplica aquí:
++    # es solo para clientes con una solicitud aceptada.
++    if id_usuario <= 0:
++        raise HTTPException(status_code=404, detail="Perfil no disponible")
++
++    try:
++        with engine.connect() as conexion:
++            perfil = perfil_publico_base(conexion, id_usuario)
++
++            if not perfil:
++                raise HTTPException(status_code=404, detail="Perfil no disponible")
++
++            id_perfil = perfil["id_perfil_profesional"]
++            foto = foto_perfil_segura(conexion, id_perfil)
++            fotos_trabajo = fotos_trabajo_seguras(conexion, id_perfil)
++
++            etiquetas = conexion.execute(
++                text("""
++                    SELECT etiqueta
++                    FROM etiquetas_profesional
++                    WHERE id_perfil_profesional = :id_perfil
++                    ORDER BY orden, id_etiqueta
++                """),
++                {"id_perfil": id_perfil}
++            ).scalars().all()
++
++            comunas = conexion.execute(
++                text("""
++                    SELECT comuna
++                    FROM comunas_cobertura_profesional
++                    WHERE id_perfil_profesional = :id_perfil
++                    ORDER BY comuna
++                """),
++                {"id_perfil": id_perfil}
++            ).scalars().all()
++
++            certificaciones = conexion.execute(
++                text("""
++                    SELECT nombre, institucion
++                    FROM certificaciones_profesional
++                    WHERE id_perfil_profesional = :id_perfil
++                        AND estado = 'validado'
++                    ORDER BY fecha_registro DESC, id_certificacion DESC
++                """),
++                {"id_perfil": id_perfil}
++            ).mappings().all()
++
++    except HTTPException:
++        raise
++
++    except Exception as error:
++        print(f"ERROR AL LEER PERFIL PÚBLICO: {error}")
++        raise HTTPException(
++            status_code=500,
++            detail="No se pudo cargar el perfil"
++        ) from error
++
++    return {
++        "id": id_usuario,
++        "nombre_corto": nombre_corto_publico(perfil["nombre"]),
++        "nombre_publico": perfil["nombre_publico"] or "",
++        "especialidad": perfil["especialidad"] or "",
++        "descripcion": perfil["descripcion"] or "",
++        "anos_experiencia": perfil["anos_experiencia"],
++        "tarifa_visita": perfil["tarifa_visita"],
++        "tarifa_urgencia": perfil["tarifa_urgencia"],
++        "radio_cobertura_km": perfil["radio_cobertura_km"],
++        "barrio": perfil["barrio"] or "",
++        "verificado": (perfil["estado_verificacion"] or "").lower() in ESTADOS_VERIFICADOS,
++        "etiquetas": list(etiquetas),
++        "comunas": list(comunas),
++        "certificaciones": [
++            {"nombre": c["nombre"], "institucion": c["institucion"] or ""}
++            for c in certificaciones
++        ],
++        "foto_url": f"/profesionales/{id_usuario}/foto?v={foto.stem[:12]}" if foto else None,
++        "trabajos": [
++            {"url": f"/profesionales/{id_usuario}/trabajos/{id_archivo}"}
++            for id_archivo, _ in fotos_trabajo
++        ],
++        "correo": (perfil["correo"] or None) if not perfil["ocultar_correo"] else None,
++    }
++
++
++@app.put("/profesionales/me/perfil")
++def actualizar_mi_perfil(
++    datos: ActualizarPerfilProfesional,
++    authorization: str | None = Header(default=None)
++):
++    sesion = profesional_desde_token(authorization)
++    id_usuario = sesion["id_usuario"]
++    id_perfil = sesion["id_perfil_profesional"]
++
++    try:
++        with engine.begin() as conexion:
++            conexion.execute(
++                text("""
++                    UPDATE perfiles_profesional
++                    SET
++                        nombre_publico = :nombre_publico,
++                        descripcion = :descripcion,
++                        tarifa_visita = :tarifa_visita,
++                        tarifa_urgencia = :tarifa_urgencia,
++                        radio_cobertura_km = :radio
++                    WHERE id_perfil_profesional = :id_perfil
++                        AND id_usuario = :id_usuario
++                """),
++                {
++                    "nombre_publico": datos.nombre_publico,
++                    "descripcion": datos.descripcion or None,
++                    "tarifa_visita": datos.tarifa_visita,
++                    "tarifa_urgencia": datos.tarifa_urgencia,
++                    "radio": datos.radio_cobertura_km,
++                    "id_perfil": id_perfil,
++                    "id_usuario": id_usuario
++                }
++            )
++
++            conexion.execute(
++                text("""
++                    DELETE FROM etiquetas_profesional
++                    WHERE id_perfil_profesional = :id_perfil
++                """),
++                {"id_perfil": id_perfil}
++            )
++
++            for orden, etiqueta in enumerate(datos.etiquetas):
++                conexion.execute(
++                    text("""
++                        INSERT INTO etiquetas_profesional (
++                            id_perfil_profesional, etiqueta, orden
++                        )
++                        VALUES (:id_perfil, :etiqueta, :orden)
++                    """),
++                    {"id_perfil": id_perfil, "etiqueta": etiqueta, "orden": orden}
++                )
++
++            conexion.execute(
++                text("""
++                    INSERT INTO privacidad_profesional (
++                        id_perfil_profesional, mostrar_whatsapp, ocultar_correo
++                    )
++                    VALUES (:id_perfil, :mostrar_whatsapp, :ocultar_correo)
++                    ON DUPLICATE KEY UPDATE
++                        mostrar_whatsapp = VALUES(mostrar_whatsapp),
++                        ocultar_correo = VALUES(ocultar_correo)
++                """),
++                {
++                    "id_perfil": id_perfil,
++                    "mostrar_whatsapp": int(datos.privacidad.mostrar_whatsapp),
++                    "ocultar_correo": int(datos.privacidad.ocultar_correo)
++                }
++            )
++
++            conexion.execute(
++                text("""
++                    INSERT INTO notificaciones_profesional (
++                        id_perfil_profesional, alertas_urgencia
++                    )
++                    VALUES (:id_perfil, :alertas_urgencia)
++                    ON DUPLICATE KEY UPDATE
++                        alertas_urgencia = VALUES(alertas_urgencia)
++                """),
++                {
++                    "id_perfil": id_perfil,
++                    "alertas_urgencia": int(datos.notificaciones.alertas_urgencia)
++                }
++            )
++
++            return leer_perfil_profesional(conexion, id_usuario, id_perfil)
++
++    except HTTPException:
++        raise
++
++    except Exception as error:
++        print(f"ERROR AL ACTUALIZAR PERFIL PROFESIONAL: {error}")
++        raise HTTPException(
++            status_code=500,
++            detail="No se pudo guardar el perfil"
++        ) from error
+diff --git a/public/INT-08.html b/public/INT-08.html
+index 662cad3..df13567 100644
+--- a/public/INT-08.html
++++ b/public/INT-08.html
+@@ -5,6 +5,7 @@
+ <link rel="stylesheet" href="vecired.css"/>
+ <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="" defer></script>
+ <script src="vecired.js" defer></script>
++<script src="int-08.js" defer></script>
+ </head><body class="bg-surface font-body-md text-body-md text-on-surface antialiased"><header class="fixed top-0 left-0 right-0 z-50 bg-surface-container-lowest border-b border-outline-variant/40 shadow-[0_1px_8px_rgba(15,41,66,0.04)]"><div class="h-16 max-w-container-max mx-auto px-space-lg flex items-center justify-between gap-space-md"><div class="flex items-center gap-space-md"><div class="flex items-center gap-space-xs"><span class="material-symbols-outlined text-secondary text-[32px]" aria-hidden="true">hub</span><span class="font-headline-sm text-headline-sm text-primary tracking-tight">VeciRed</span></div><div class="hidden lg:flex items-center gap-space-2xs bg-surface-container-low border border-outline-variant/60 rounded-full px-space-sm py-1"><span class="material-symbols-outlined text-secondary text-[16px]">location_on</span><span class="font-label-sm text-label-sm text-secondary uppercase">Tu Barrio:</span><span id="spanUbicacion" class="font-label-sm text-label-sm text-on-surface font-semibold">Santiago Centro / Barrio Lastarria</span></div></div><nav class="hidden md:flex items-center gap-space-lg" data-active-classes="text-primary font-bold border-b-2 border-primary">
+   <a id="btnComoFunciona" class="font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors pb-1 cursor-pointer" data-path="como-funciona" href="INT-01.html">Cómo funciona</a>
+ 
+@@ -33,7 +34,7 @@
+   </div>
+ 
+   <a id="btnGarantia" class="font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors pb-1 cursor-pointer" data-path="garantia-de-confianza" href="INT-00-teryser.html">Garantía de confianza</a>
+-</nav><div class="flex items-center gap-space-md"><span class="hidden sm:inline-block font-label-md text-label-md text-on-surface-variant"><a href="INT-02.html" class="hover:text-primary transition-colors">¿Ya tienes cuenta?</a> <a href="INT-04.html" class="font-semibold text-primary underline decoration-outline-variant hover:opacity-80">Iniciar Sesión</a></span><div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center"><span class="material-symbols-outlined text-on-primary text-[18px]">person</span></div></div></div></header><main class="w-full pt-16 bg-surface min-h-[calc(100vh-16rem)]"><div class="flex flex-col w-full">
++</nav><div class="flex items-center gap-space-md"><span class="hidden sm:inline-block font-label-md text-label-md text-on-surface-variant"><a href="INT-02.html" class="hover:text-primary transition-colors">¿Ya tienes cuenta?</a> <a href="INT-04.html" class="font-semibold text-primary underline decoration-outline-variant hover:opacity-80">Iniciar Sesión</a></span><div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center"><span class="material-symbols-outlined text-on-primary text-[18px]">person</span></div></div></div></header><main class="w-full pt-16 bg-surface min-h-[calc(100vh-16rem)]" data-vr-session="tech" data-vr-store-scope="user"><div class="flex flex-col w-full">
+ <!-- Dynamic Notification / Status Bar -->
+ <div class="w-full bg-surface-container-low px-space-lg py-space-xs">
+ <div class="max-w-container-max mx-auto flex flex-wrap items-center justify-between gap-space-sm">
+@@ -46,9 +47,9 @@
+ <span class="text-on-surface font-semibold">Editar Perfil</span>
+ </nav>
+ <!-- Auto-Save Timestamp -->
+-<div class="flex items-center gap-space-2xs text-secondary font-label-sm text-label-sm bg-surface-container-lowest px-space-sm py-1 rounded-full shadow-sm">
+-<span class="material-symbols-outlined text-[15px] font-bold">cloud_done</span>
+-<span>Cambios guardados automáticamente hace 1 min</span>
++<div class="flex items-center gap-space-2xs text-on-surface-variant font-label-sm text-label-sm bg-surface-container-lowest px-space-sm py-1 rounded-full shadow-sm" role="status" aria-live="polite">
++<span id="estado-sincronizacion-icono" class="material-symbols-outlined text-[15px] font-bold" aria-hidden="true">cloud_sync</span>
++<span id="estado-sincronizacion">Cargando perfil…</span>
+ </div>
+ </div>
+ </div>
+@@ -58,11 +59,11 @@
+ <div class="flex flex-col gap-space-2xs">
+ <div class="flex flex-wrap items-center gap-space-sm">
+ <h1 class="font-headline-xl text-headline-xl text-primary font-bold tracking-tight">
+-            Editar Perfil Profesional: Roberto D.
++            Editar Perfil Profesional<span data-vr-user="nombreCorto" data-vr-user-prefix=": "></span>
+           </h1>
+-<div class="inline-flex items-center gap-1.5 bg-secondary-container/30 text-on-secondary-container px-space-sm py-1 rounded-full">
+-<span class="material-symbols-outlined text-[16px] text-secondary" style="font-variation-settings: 'FILL' 1;">verified</span>
+-<span class="font-label-sm text-label-sm uppercase tracking-wider font-bold">Sello Vecino Verificado Activo</span>
++<div id="sello-verificado" hidden class="inline-flex items-center gap-1.5 bg-secondary-container/30 text-on-secondary-container px-space-sm py-1 rounded-full">
++<span class="material-symbols-outlined text-[16px] text-secondary" style="font-variation-settings: 'FILL' 1;" aria-hidden="true">verified</span>
++<span class="font-label-sm text-label-sm uppercase tracking-wider font-bold">Perfil verificado</span>
+ </div>
+ </div>
+ <p class="font-body-md text-body-md text-on-surface-variant">
+@@ -71,12 +72,12 @@
+ </div>
+ <!-- Quick Action Controls -->
+ <div class="flex items-center gap-space-sm self-start md:self-center">
+-<button class="inline-flex items-center gap-space-xs bg-surface-container-lowest text-on-surface hover:bg-surface-container-low px-space-md py-2.5 rounded-lg shadow-sm transition-all active:scale-[0.98]" type="button" data-go="INT-13.html">
+-<span class="material-symbols-outlined text-[18px] text-on-surface-variant">visibility</span>
++<button class="inline-flex items-center gap-space-xs bg-surface-container-lowest text-on-surface hover:bg-surface-container-low px-space-md py-2.5 rounded-lg shadow-sm transition-all active:scale-[0.98]" type="button" data-int08-accion="vista-previa" aria-haspopup="dialog">
++<span class="material-symbols-outlined text-[18px] text-on-surface-variant" aria-hidden="true">visibility</span>
+ <span class="font-label-md text-label-md">Vista Previa Perfil Público</span>
+ </button>
+-<button class="inline-flex items-center gap-space-xs bg-primary text-on-primary hover:bg-primary-container px-space-lg py-2.5 rounded-lg shadow-md transition-all active:scale-[0.98]" type="button" data-toast="Cambios guardados.">
+-<span class="material-symbols-outlined text-[18px]">save</span>
++<button class="inline-flex items-center gap-space-xs bg-primary text-on-primary hover:bg-primary-container px-space-lg py-2.5 rounded-lg shadow-md transition-all active:scale-[0.98]" type="button" data-int08-accion="guardar">
++<span class="material-symbols-outlined text-[18px]" aria-hidden="true">save</span>
+ <span class="font-label-md text-label-md">Guardar Cambios</span>
+ </button>
+ </div>
+@@ -84,6 +85,11 @@
+ </header>
+ <!-- Main Content Layout (Desktop Split Architecture) -->
+ <div class="max-w-container-max mx-auto w-full px-space-lg py-space-xl">
++<div id="aviso-cuenta" hidden class="mb-space-lg flex items-start gap-space-sm bg-surface-container-low text-on-surface rounded-xl p-space-md shadow-sm" role="status">
++<span class="material-symbols-outlined text-secondary text-[22px]" aria-hidden="true">info</span>
++<p class="font-body-sm text-body-sm" data-aviso-texto></p>
++</div>
++<div id="errores-formulario" hidden class="mb-space-lg flex flex-col gap-space-2xs bg-error-container text-on-error-container rounded-xl p-space-md shadow-sm" role="alert" tabindex="-1"></div>
+ <div class="grid grid-cols-1 lg:grid-cols-12 gap-space-xl">
+ <!-- LEFT COLUMN: Professional Details & Core Form -->
+ <section class="lg:col-span-7 flex flex-col gap-space-xl">
+@@ -92,27 +98,28 @@
+ <div class="flex flex-col sm:flex-row items-start sm:items-center gap-space-lg">
+ <!-- Avatar Frame with Status Indicator -->
+ <div class="relative shrink-0">
+-<img alt="Retrato profesional de Roberto D." class="w-24 h-24 sm:w-28 sm:h-28 rounded-full object-cover shadow-sm" src="https://lh3.googleusercontent.com/aida-public/AB6AXuBbzWYRLoe31eJM1I0AChpqHlUGc1u08EpE-WST1lu-toYvtehK3VwW0fPtXc75DDPx_ON32_ebW33cvvIniF4jWFN5mwIFdeX5d8Ru8CY9xsehEtZirg_WRhUwmgdEdMjSCVivpQ3p6XSUX6FUOyjZQqNGq3AvnodboTHBfzN2oQv3iZCcWYx3TybZe1OurhFOWepWmtRzty8sR0qnk6v8qWXJhG19qySWT6j71odb65qG3BgKRR8K"/>
+-<div class="absolute bottom-1 right-1 bg-secondary text-on-secondary rounded-full p-1 shadow-md flex items-center justify-center">
+-<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">verified</span>
++<img alt="Retrato profesional" data-vr-user="nombre" data-vr-user-attr="alt" data-vr-user-prefix="Retrato profesional de " data-vr-user-fallback="Retrato profesional" class="w-24 h-24 sm:w-28 sm:h-28 rounded-full object-cover shadow-sm bg-surface-container" src="placeholder-user.jpg"/>
++<div id="sello-avatar" hidden class="absolute bottom-1 right-1 bg-secondary text-on-secondary rounded-full p-1 shadow-md flex items-center justify-center">
++<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;" aria-hidden="true">verified</span>
++<span class="sr-only">Perfil verificado</span>
+ </div>
+ </div>
+ <!-- Avatar Action Controls -->
+ <div class="flex flex-col gap-space-xs flex-1">
+ <div class="flex items-center gap-space-sm">
+-<button class="bg-surface-container text-on-surface hover:bg-surface-container-high px-space-md py-2 rounded-lg font-label-md text-label-md transition-colors shadow-sm" type="button">
++<button class="bg-surface-container text-on-surface px-space-md py-2 rounded-lg font-label-md text-label-md transition-colors shadow-sm opacity-60 cursor-not-allowed" type="button" disabled aria-describedby="foto-pendiente">
+                   Cambiar Foto
+                 </button>
+-<button class="text-error hover:text-on-error-container font-label-md text-label-md px-space-xs py-2 transition-colors" type="button">
++<button class="text-error font-label-md text-label-md px-space-xs py-2 transition-colors opacity-60 cursor-not-allowed" type="button" disabled aria-describedby="foto-pendiente">
+                   Eliminar
+                 </button>
+ </div>
+ <p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+-                Foto nítida de frente con buena iluminación. Un rostro visible aumenta las contrataciones en tu cuadrante en un <strong class="text-on-surface font-semibold">40%</strong>.
++                Usa una foto nítida de frente y con buena iluminación para que tus vecinos te reconozcan.
+               </p>
+-<div class="flex items-center gap-space-2xs text-secondary font-label-sm text-label-sm">
+-<span class="material-symbols-outlined text-[14px]">shield_person</span>
+-<span>Rostro cotejado mediante Reconocimiento Biométrico VeciRed</span>
++<div class="flex items-center gap-space-2xs text-on-surface-variant font-label-sm text-label-sm">
++<span class="material-symbols-outlined text-[14px]" aria-hidden="true">schedule</span>
++<span id="foto-pendiente">Gestión de foto de perfil: pendiente de configuración</span>
+ </div>
+ </div>
+ </div>
+@@ -128,22 +135,22 @@
+ <!-- Official Registered Name (Verified Lock) -->
+ <div class="flex flex-col gap-space-2xs">
+ <div class="flex items-center justify-between">
+-<label class="font-label-md text-label-md text-on-surface-variant font-medium">Nombre Legal Cotejado</label>
+-<span class="inline-flex items-center gap-1 text-secondary font-label-sm text-label-sm">
+-<span class="material-symbols-outlined text-[14px]">lock</span>
+-                Cotejado con documento de identidad
++<label class="font-label-md text-label-md text-on-surface-variant font-medium" for="nombre-legal">Nombre Legal</label>
++<span class="inline-flex items-center gap-1 text-on-surface-variant font-label-sm text-label-sm">
++<span class="material-symbols-outlined text-[14px]" aria-hidden="true">lock</span>
++                Solo lectura
+               </span>
+ </div>
+ <div class="relative flex items-center">
+-<input class="w-full h-12 px-space-md bg-surface-container-low text-on-surface rounded-lg font-body-md text-body-md cursor-not-allowed opacity-90 shadow-inner" disabled="" type="text" value="Roberto Díaz M."/>
+-<span class="material-symbols-outlined absolute right-space-md text-secondary text-[20px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
++<input id="nombre-legal" class="w-full h-12 px-space-md bg-surface-container-low text-on-surface rounded-lg font-body-md text-body-md cursor-not-allowed opacity-90 shadow-inner" readonly aria-readonly="true" type="text" value="" data-vr-nostore=""/>
++<span class="material-symbols-outlined absolute right-space-md text-outline text-[20px]" aria-hidden="true">lock</span>
+ </div>
+ <span class="font-body-sm text-body-sm text-on-surface-variant">Para modificar tu nombre legal debes solicitar una re-validación de cédula con soporte.</span>
+ </div>
+ <!-- Public Commercial Alias -->
+ <div class="flex flex-col gap-space-2xs">
+ <label class="font-label-md text-label-md text-on-surface font-semibold" for="alias-input">Nombre Comercial o Alias de Perfil</label>
+-<input class="w-full h-12 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container transition-all" id="alias-input" type="text" value="Don Roberto - Gasfitería &amp; Plomería"/>
++<input class="w-full h-12 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container transition-all" id="alias-input" type="text" value="" maxlength="100" autocomplete="off" data-vr-nostore=""/>
+ <span class="font-body-sm text-body-sm text-on-surface-variant">Este es el encabezado que verán tus vecinos cuando busquen servicios de urgencia o agenda.</span>
+ </div>
+ <!-- Main Specialty Dropdown -->
+@@ -151,10 +158,11 @@
+ <label class="font-label-md text-label-md text-on-surface font-semibold" for="specialty-select">Rubro y Especialidad Primaria</label>
+ <div class="relative">
+ <div class="absolute left-space-md top-1/2 -translate-y-1/2 text-primary flex items-center">
+-<span class="material-symbols-outlined text-[20px]">plumbing</span>
++<span class="material-symbols-outlined text-[20px]" aria-hidden="true">handyman</span>
+ </div>
+-<select class="w-full h-12 pl-11 pr-space-lg bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-primary-container transition-all cursor-pointer" id="specialty-select">
+-<option selected="">Gasfitería / Plomería y Redes Sanitarias</option>
++<select class="w-full h-12 pl-11 pr-space-lg bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-primary-container transition-all cursor-pointer" id="specialty-select" data-vr-nostore="">
++<option value="">Selecciona tu especialidad</option>
++<option>Gasfitería / Plomería y Redes Sanitarias</option>
+ <option>Electricidad Domiciliaria &amp; Certificaciones SEC</option>
+ <option>Cerrajería de Urgencia y Seguridad</option>
+ <option>Climatización, Calderas y Aire Acondicionado</option>
+@@ -175,30 +183,25 @@
+ <div class="flex flex-col gap-space-2xs">
+ <div class="flex items-center justify-between">
+ <label class="font-label-md text-label-md text-on-surface font-semibold" for="bio-input">Descripción Profesional para Vecinos</label>
+-<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums" id="char-counter">263 / 600 caracteres</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums" id="char-counter" aria-live="polite">0 / 600 caracteres</span>
+ </div>
+-<textarea class="w-full p-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container leading-relaxed resize-none transition-all" id="bio-input" rows="4">Maestro gasfíter con más de 12 años resolviendo averías de agua, gas y sanitarias en el barrio. Puntualidad, herramientas certificadas y garantía de 30 días en mano de obra. Atención rápida en cuadrante cercano.</textarea>
++<textarea class="w-full p-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container leading-relaxed resize-none transition-all" id="bio-input" rows="4" maxlength="600" aria-describedby="char-counter" data-vr-nostore=""></textarea>
+ <p class="font-body-sm text-body-sm text-on-surface-variant">Destaca tu cercanía, garantías explícitas y años de experiencia en la comuna.</p>
+ </div>
+ <!-- Official Certification Inputs -->
+ <div class="flex flex-col gap-space-2xs">
+ <div class="flex items-center justify-between">
+-<label class="font-label-md text-label-md text-on-surface font-semibold">Certificación Técnica Registrada</label>
+-<div class="flex items-center gap-1 text-secondary font-label-sm text-label-sm bg-secondary-container/20 px-2 py-0.5 rounded">
+-<span class="material-symbols-outlined text-[13px]" style="font-variation-settings: 'FILL' 1;">verified</span>
+-<span>Certificado Validado</span>
+-</div>
+-</div>
+-<div class="relative flex items-center">
+-<span class="material-symbols-outlined absolute left-space-md text-secondary text-[20px]">workspace_premium</span>
+-<input class="w-full h-12 pl-11 pr-10 bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" type="text" value="SEC Instalador Gasfiter Clase 3 (Reg. #88492-CL)"/>
+-<span class="material-symbols-outlined absolute right-space-md text-secondary text-[18px]">verified</span>
++<h3 class="font-label-md text-label-md text-on-surface font-semibold" id="titulo-certificaciones">Certificaciones Técnicas Registradas</h3>
+ </div>
++<ul id="lista-certificaciones" class="flex flex-col gap-space-xs" aria-labelledby="titulo-certificaciones">
++<li class="font-body-sm text-body-sm text-on-surface-variant p-space-sm bg-surface-container-low rounded-lg">Cargando certificaciones…</li>
++</ul>
++<span class="font-body-sm text-body-sm text-on-surface-variant">El estado de cada certificación lo asigna el equipo de verificación de VeciRed.</span>
+ </div>
+ <!-- Diagnostic Fee Range -->
+ <div class="flex flex-col gap-space-2xs pt-space-xs">
+ <div class="flex items-center gap-space-xs">
+-<label class="font-label-md text-label-md text-on-surface font-semibold">Tarifa Visita Diagnóstica en Cuadrante</label>
++<span class="font-label-md text-label-md text-on-surface font-semibold">Tarifas de Atención</span>
+ <div class="group relative flex items-center cursor-help">
+ <span class="material-symbols-outlined text-[16px] text-outline">help</span>
+ <div class="hidden group-hover:flex absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 p-2 bg-primary text-on-primary rounded text-body-sm shadow-xl z-20">
+@@ -208,21 +211,21 @@
+ </div>
+ <div class="grid grid-cols-2 gap-space-md">
+ <div class="flex flex-col gap-1">
+-<span class="font-label-sm text-label-sm text-on-surface-variant">Mínimo sugerido</span>
++<label class="font-label-sm text-label-sm text-on-surface-variant" for="tarifa-visita">Tarifa de visita (CLP)</label>
+ <div class="relative flex items-center">
+-<span class="absolute left-space-sm text-on-surface-variant font-semibold">$</span>
+-<input class="w-full h-11 pl-7 pr-space-sm bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" type="text" value="10.500 CLP"/>
++<span class="absolute left-space-sm text-on-surface-variant font-semibold" aria-hidden="true">$</span>
++<input id="tarifa-visita" class="w-full h-11 pl-7 pr-space-sm bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" type="text" inputmode="numeric" autocomplete="off" value="" data-vr-nostore=""/>
+ </div>
+ </div>
+ <div class="flex flex-col gap-1">
+-<span class="font-label-sm text-label-sm text-on-surface-variant">Máximo sugerido</span>
++<label class="font-label-sm text-label-sm text-on-surface-variant" for="tarifa-urgencia">Tarifa de urgencia (CLP)</label>
+ <div class="relative flex items-center">
+-<span class="absolute left-space-sm text-on-surface-variant font-semibold">$</span>
+-<input class="w-full h-11 pl-7 pr-space-sm bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" type="text" value="13.500 CLP"/>
++<span class="absolute left-space-sm text-on-surface-variant font-semibold" aria-hidden="true">$</span>
++<input id="tarifa-urgencia" class="w-full h-11 pl-7 pr-space-sm bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" type="text" inputmode="numeric" autocomplete="off" value="" data-vr-nostore=""/>
+ </div>
+ </div>
+ </div>
+-<span class="font-body-sm text-body-sm text-on-surface-variant">Monto sugerido deducible del trabajo final si el cliente acepta la cotización.</span>
++<span class="font-body-sm text-body-sm text-on-surface-variant">Monto único en pesos chilenos, sin decimales. La tarifa de visita es deducible del trabajo final si el cliente acepta la cotización.</span>
+ </div>
+ </div>
+ <!-- 4. Specialties & Service Tags Card -->
+@@ -239,37 +242,15 @@
+ <span class="material-symbols-outlined text-outline">label</span>
+ </div>
+ <!-- Tag Cloud Chips -->
+-<div class="flex flex-wrap gap-space-xs" id="tags-container">
+-<span class="inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high">
+-<span>Reparación de llaves y monomandos</span>
+-<button class="text-outline hover:text-error flex items-center" type="button"><span class="material-symbols-outlined text-[15px]">close</span></button>
+-</span>
+-<span class="inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high">
+-<span>Instalación de artefactos sanitarios</span>
+-<button class="text-outline hover:text-error flex items-center" type="button"><span class="material-symbols-outlined text-[15px]">close</span></button>
+-</span>
+-<span class="inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high">
+-<span>Detección y reparación de fugas</span>
+-<button class="text-outline hover:text-error flex items-center" type="button"><span class="material-symbols-outlined text-[15px]">close</span></button>
+-</span>
+-<span class="inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high">
+-<span>Destape de alcantarillado y sifones</span>
+-<button class="text-outline hover:text-error flex items-center" type="button"><span class="material-symbols-outlined text-[15px]">close</span></button>
+-</span>
+-<span class="inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high">
+-<span>Calefones y Termos a Gas</span>
+-<button class="text-outline hover:text-error flex items-center" type="button"><span class="material-symbols-outlined text-[15px]">close</span></button>
+-</span>
+-<span class="inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high">
+-<span>Redes de Cobre y Termofusión</span>
+-<button class="text-outline hover:text-error flex items-center" type="button"><span class="material-symbols-outlined text-[15px]">close</span></button>
+-</span>
++<div class="flex flex-wrap gap-space-xs" id="tags-container" aria-live="polite">
++<span class="font-body-sm text-body-sm text-on-surface-variant">Aún no has agregado especialidades.</span>
+ </div>
+ <!-- Add Tag Input -->
+ <div class="flex items-center gap-space-sm pt-space-xs">
+-<input id="tag-input" aria-label="Nueva especialidad" maxlength="60" class="flex-1 min-w-0 h-11 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" placeholder="Escribe otra especialidad (ej. Instalación de tinas de hidromasaje)..." type="text"/>
+-<button id="tag-add" class="shrink-0 h-11 px-space-md bg-surface-container-high text-primary hover:bg-surface-variant font-label-md text-label-md rounded-lg flex items-center gap-1 shadow-sm transition-colors" type="button">
+-<span class="material-symbols-outlined text-[18px]">add</span>
++<label for="tag-input" class="sr-only">Nueva especialidad</label>
++<input id="tag-input" class="flex-1 min-w-0 h-11 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" placeholder="Escribe una especialidad (máx. 40 caracteres)..." type="text" maxlength="40" autocomplete="off" data-vr-nostore=""/>
++<button id="tag-agregar" class="shrink-0 h-11 px-space-md bg-surface-container-high text-primary hover:bg-surface-variant font-label-md text-label-md rounded-lg flex items-center gap-1 shadow-sm transition-colors" type="button">
++<span class="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+               Agregar
+             </button>
+ </div>
+@@ -288,39 +269,40 @@
+ </div>
+ </div>
+ <div class="flex flex-col gap-space-md">
+-<!-- Toggle 1: ON -->
++<p id="origen-preferencias" hidden class="font-body-sm text-body-sm text-on-surface-variant">Se muestran los valores por defecto. Tus preferencias guardadas se cargarán cuando el servidor publique la ruta del perfil.</p>
++<!-- Toggle 1 -->
+ <div class="flex items-start justify-between gap-space-md p-space-sm rounded-lg hover:bg-surface-container-low transition-colors">
+ <div class="flex flex-col">
+-<span class="font-label-lg text-label-lg text-on-surface font-semibold">Mostrar teléfono directo a clientes con solicitud aceptada</span>
++<span id="pref-whatsapp-titulo" class="font-label-lg text-label-lg text-on-surface font-semibold">Mostrar teléfono directo a clientes con solicitud aceptada</span>
+ <span class="font-body-sm text-body-sm text-on-surface-variant">Permite que el cliente vea tu canal directo de WhatsApp tras formalizar y aceptar la propuesta en la app.</span>
+ </div>
+ <label class="relative inline-flex items-center cursor-pointer shrink-0 mt-1">
+-<input checked="" class="sr-only peer" type="checkbox"/>
++<input id="pref-whatsapp" class="sr-only peer" type="checkbox" role="switch" aria-labelledby="pref-whatsapp-titulo" data-vr-nostore=""/>
+ <div class="w-11 h-6 bg-surface-variant peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-secondary"></div>
+ </label>
+ </div>
+-<!-- Toggle 2: OFF -->
++<!-- Toggle 2 -->
+ <div class="flex items-start justify-between gap-space-md p-space-sm rounded-lg hover:bg-surface-container-low transition-colors">
+ <div class="flex flex-col">
+-<span class="font-label-lg text-label-lg text-on-surface font-semibold">Mostrar correo electrónico en perfil público</span>
+-<span class="font-body-sm text-body-sm text-on-surface-variant">Mantiene tu dirección de correo electrónico oculta a visitantes generales para evitar spam y scraping masivo.</span>
++<span id="pref-correo-titulo" class="font-label-lg text-label-lg text-on-surface font-semibold">Mostrar correo electrónico en perfil público</span>
++<span class="font-body-sm text-body-sm text-on-surface-variant">Desactivado, tu dirección de correo electrónico queda oculta a visitantes generales para evitar spam y scraping masivo.</span>
+ </div>
+ <label class="relative inline-flex items-center cursor-pointer shrink-0 mt-1">
+-<input class="sr-only peer" type="checkbox"/>
++<input id="pref-correo" class="sr-only peer" type="checkbox" role="switch" aria-labelledby="pref-correo-titulo" data-vr-nostore=""/>
+ <div class="w-11 h-6 bg-surface-variant peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-secondary"></div>
+ </label>
+ </div>
+-<!-- Toggle 3: ON (Emergency 24/7) -->
++<!-- Toggle 3 (Emergency 24/7) -->
+ <div class="flex items-start justify-between gap-space-md p-space-sm rounded-lg bg-surface-container-low/60">
+ <div class="flex flex-col">
+ <div class="flex items-center gap-space-xs">
+-<span class="font-label-lg text-label-lg text-primary font-bold">Permitir llamadas de urgencia 24/7 (Modo Urgencias Activo)</span>
++<span id="pref-urgencias-titulo" class="font-label-lg text-label-lg text-primary font-bold">Recibir notificaciones de urgencia 24/7</span>
+ <span class="bg-error/15 text-error font-label-sm text-label-sm px-1.5 py-0.5 rounded uppercase font-bold">Prioritario</span>
+ </div>
+-<span class="font-body-sm text-body-sm text-on-surface-variant">Recibe alertas sonoras push para emergencias de roturas de cañería o fugas de gas a menos de 3 km a cualquier hora.</span>
++<span class="font-body-sm text-body-sm text-on-surface-variant">Recibe alertas de emergencias como roturas de cañería o fugas de gas dentro de tu radio de cobertura, a cualquier hora.</span>
+ </div>
+ <label class="relative inline-flex items-center cursor-pointer shrink-0 mt-1">
+-<input checked="" class="sr-only peer" type="checkbox"/>
++<input id="pref-urgencias" class="sr-only peer" type="checkbox" role="switch" aria-labelledby="pref-urgencias-titulo" data-vr-nostore=""/>
+ <div class="w-11 h-6 bg-surface-variant peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-secondary"></div>
+ </label>
+ </div>
+@@ -338,45 +320,43 @@
+                 Zona de Cobertura Barrial
+               </h2>
+ </div>
+-<span class="font-label-sm text-label-sm bg-secondary-container/30 text-on-secondary-container px-2 py-0.5 rounded font-bold">GPS Activo</span>
+ </div>
+-<!-- Base Location Selector -->
++<!-- Base Location -->
+ <div class="flex flex-col gap-space-2xs">
+-<label class="font-label-sm text-label-sm text-on-surface-variant font-semibold uppercase tracking-wider">Centro de Operaciones / Taller</label>
++<span class="font-label-sm text-label-sm text-on-surface-variant font-semibold uppercase tracking-wider">Centro de Operaciones / Barrio</span>
+ <div class="flex items-center gap-space-xs p-space-sm bg-surface-container-low rounded-lg text-primary font-body-sm text-body-sm font-medium">
+-<span class="material-symbols-outlined text-secondary text-[18px]">location_on</span>
+-<span class="truncate">Estación Central, Santiago (Sector Las Rejas / Alameda)</span>
+-<button class="ml-auto text-secondary hover:underline font-label-sm text-label-sm" type="button">Modificar</button>
++<span class="material-symbols-outlined text-secondary text-[18px]" aria-hidden="true">location_on</span>
++<span id="centro-operaciones" class="truncate">No especificada</span>
+ </div>
+ </div>
+ <!-- Radius Selector Tabs -->
+ <div class="flex flex-col gap-space-2xs">
+-<label class="font-label-sm text-label-sm text-on-surface-variant font-semibold">Radio Máximo de Cobertura</label>
+-<div class="grid grid-cols-4 gap-space-xs bg-surface-container p-1 rounded-lg">
+-<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button">3 km</button>
+-<button class="py-1.5 text-center font-label-md text-label-md rounded-md bg-primary text-on-primary font-bold shadow-sm" type="button">5 km (Activo)</button>
+-<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button">8 km</button>
+-<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button">10 km</button>
++<span id="titulo-radio" class="font-label-sm text-label-sm text-on-surface-variant font-semibold">Radio Máximo de Cobertura</span>
++<div id="selector-radio" class="grid grid-cols-4 gap-space-xs bg-surface-container p-1 rounded-lg" role="radiogroup" aria-labelledby="titulo-radio">
++<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button" role="radio" aria-checked="false" data-radio-km="3">3 km</button>
++<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button" role="radio" aria-checked="false" data-radio-km="5">5 km</button>
++<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button" role="radio" aria-checked="false" data-radio-km="8">8 km</button>
++<button class="py-1.5 text-center font-label-md text-label-md rounded-md text-on-surface hover:bg-surface-container-highest transition-colors" type="button" role="radio" aria-checked="false" data-radio-km="10">10 km</button>
+ </div>
+ </div>
+ <!-- High-End Dark Navy Radar Visualizer Display -->
+-<div class="relative w-full aspect-square max-h-72 bg-primary-container rounded-xl overflow-hidden shadow-inner flex items-center justify-center p-space-md select-none">
++<div class="relative w-full aspect-square max-h-72 bg-primary-container rounded-xl overflow-hidden shadow-inner flex items-center justify-center p-space-md select-none" aria-hidden="true">
+ <!-- Concentric Grid Circles -->
+ <div class="absolute w-[88%] h-[88%] rounded-full border border-surface-container/15 flex items-center justify-center pointer-events-none">
+-<span class="absolute -top-3 font-label-sm text-[10px] text-surface-container/50">5 km (Límite Máx.)</span>
++<span id="radar-label-exterior" class="absolute -top-3 font-label-sm text-[10px] text-surface-container/50">Radio no especificado</span>
+ </div>
+ <div class="absolute w-[58%] h-[58%] rounded-full border border-surface-container/20 flex items-center justify-center pointer-events-none">
+-<span class="absolute -top-3 font-label-sm text-[10px] text-surface-container/50">3 km</span>
++<span id="radar-label-medio" class="absolute -top-3 font-label-sm text-[10px] text-surface-container/50"></span>
+ </div>
+ <div class="absolute w-[28%] h-[28%] rounded-full border border-secondary/40 flex items-center justify-center pointer-events-none">
+-<span class="absolute -top-3 font-label-sm text-[10px] text-secondary">1 km</span>
++<span id="radar-label-interior" class="absolute -top-3 font-label-sm text-[10px] text-secondary"></span>
+ </div>
+ <!-- Coordinate Crosshairs -->
+ <div class="absolute inset-x-0 h-px bg-surface-container/10"></div>
+ <div class="absolute inset-y-0 w-px bg-surface-container/10"></div>
+ <!-- Radar Sweep Simulation Effect -->
+ <div class="absolute inset-0 bg-[conic-gradient(from_0deg,transparent_0_300deg,rgba(0,106,97,0.35)_360deg)] rounded-full animate-spin [animation-duration:8s]"></div>
+-<!-- Center Base Marker (Roberto's Workshop) -->
++<!-- Center Base Marker -->
+ <div class="relative z-10 flex flex-col items-center">
+ <div class="w-4 h-4 rounded-full bg-secondary ring-4 ring-secondary/30 flex items-center justify-center animate-pulse">
+ <div class="w-1.5 h-1.5 rounded-full bg-white"></div>
+@@ -385,42 +365,21 @@
+                 Tu Taller / Base
+               </div>
+ </div>
+-<!-- Neighborhood Points within Radar Area -->
+-<!-- Estación Central -->
+-<div class="absolute top-[28%] left-[28%] z-10 flex items-center gap-1 group">
+-<div class="w-2 h-2 rounded-full bg-secondary-container"></div>
+-<span class="font-label-sm text-[10px] text-surface-container-low font-medium">Estación Central</span>
+-</div>
+-<!-- Santiago Centro -->
+-<div class="absolute top-[32%] right-[22%] z-10 flex items-center gap-1">
+-<div class="w-2 h-2 rounded-full bg-surface-container-high"></div>
+-<span class="font-label-sm text-[10px] text-surface-container-low font-medium">Santiago Centro</span>
+-</div>
+-<!-- Lo Valledor -->
+-<div class="absolute bottom-[24%] left-[34%] z-10 flex items-center gap-1">
+-<div class="w-2 h-2 rounded-full bg-surface-container-high"></div>
+-<span class="font-label-sm text-[10px] text-surface-container-low font-medium">Lo Valledor</span>
+-</div>
+-<!-- Maipú Norte -->
+-<div class="absolute bottom-[36%] right-[18%] z-10 flex items-center gap-1">
+-<div class="w-2 h-2 rounded-full bg-secondary-container"></div>
+-<span class="font-label-sm text-[10px] text-surface-container-low font-medium">Maipú Norte</span>
+-</div>
+-<!-- Dynamic Estimated Time Pill Overlay -->
++<!-- Estimated Time Pill Overlay -->
+ <div class="absolute bottom-space-sm left-space-sm z-20 bg-surface/90 backdrop-blur-md px-space-sm py-1 rounded-full shadow-md flex items-center gap-1.5">
+-<span class="material-symbols-outlined text-secondary text-[16px]">schedule</span>
+-<span class="font-label-sm text-label-sm text-primary font-bold">15 - 20 min llegada promedio</span>
++<span class="material-symbols-outlined text-on-surface-variant text-[16px]">schedule</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant font-bold">Tiempo de llegada: sin datos todavía</span>
+ </div>
+ </div>
+-<!-- Real-Time Reach Projection Stats -->
++<!-- Reach Projection Stats -->
+ <div class="grid grid-cols-2 gap-space-sm pt-space-2xs">
+ <div class="bg-surface-container-low p-space-sm rounded-lg flex flex-col">
+-<span class="font-headline-sm text-headline-sm text-primary font-bold">~42.000</span>
+-<span class="font-label-sm text-label-sm text-on-surface-variant leading-snug">Viviendas y locales en tu perímetro de 5 km</span>
++<span class="font-label-md text-label-md text-on-surface-variant font-bold">Sin datos disponibles todavía</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant leading-snug">Viviendas y locales en <span id="alcance-radio">tu radio (no especificado)</span></span>
+ </div>
+ <div class="bg-surface-container-low p-space-sm rounded-lg flex flex-col">
+-<span class="font-headline-sm text-headline-sm text-secondary font-bold">15 - 22</span>
+-<span class="font-label-sm text-label-sm text-on-surface-variant leading-snug">trabajos/sem demanda estimada de plomería</span>
++<span class="font-label-md text-label-md text-on-surface-variant font-bold">Sin datos disponibles todavía</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant leading-snug">Demanda estimada de trabajos por semana</span>
+ </div>
+ </div>
+ </div>
+@@ -439,58 +398,57 @@
+ <span class="material-symbols-outlined text-[24px]">military_tech</span>
+ </div>
+ <div class="flex flex-col">
+-<span class="font-label-lg text-label-lg font-bold text-white tracking-wide">Membresía VeciPro Gold Activa</span>
+-<span class="font-body-sm text-body-sm text-primary-fixed-dim">0% Comisión Barrial en servicios directos</span>
++<span class="font-label-lg text-label-lg font-bold text-white tracking-wide">Membresía VeciPro</span>
++<span class="font-body-sm text-body-sm text-primary-fixed-dim">Pendiente de configuración</span>
+ </div>
+ </div>
+-<span class="font-label-sm text-label-sm bg-secondary-container/20 text-secondary-container px-2 py-1 rounded font-bold">Al día</span>
+ </div>
+ <!-- Trust & Background Checklist -->
+ <div class="flex flex-col gap-space-xs pt-space-2xs">
+ <div class="flex items-center justify-between p-space-xs rounded-lg hover:bg-surface-container-low transition-colors">
+ <div class="flex items-center gap-space-xs">
+-<span class="material-symbols-outlined text-secondary text-[20px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+-<span class="font-body-sm text-body-sm text-on-surface font-medium">Verificación de Identidad y Cédula</span>
++<span class="material-symbols-outlined text-outline text-[20px]" aria-hidden="true">badge</span>
++<span class="font-body-sm text-body-sm text-on-surface font-medium">Estado de verificación del perfil</span>
+ </div>
+-<span class="font-label-sm text-label-sm text-secondary bg-secondary-container/20 px-2 py-0.5 rounded font-bold">Aprobado</span>
++<span id="estado-verificacion-identidad" class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container px-2 py-0.5 rounded font-bold">Pendiente de configuración</span>
+ </div>
+ <div class="flex items-center justify-between p-space-xs rounded-lg hover:bg-surface-container-low transition-colors">
+ <div class="flex items-center gap-space-xs">
+-<span class="material-symbols-outlined text-secondary text-[20px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
++<span class="material-symbols-outlined text-outline text-[20px]" aria-hidden="true">gavel</span>
+ <span class="font-body-sm text-body-sm text-on-surface font-medium">Antecedentes Penales y Judiciales</span>
+ </div>
+-<span class="font-label-sm text-label-sm text-secondary bg-secondary-container/20 px-2 py-0.5 rounded font-bold">Sin anotaciones</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container px-2 py-0.5 rounded font-bold">Sin datos todavía</span>
+ </div>
+ <div class="flex items-center justify-between p-space-xs rounded-lg hover:bg-surface-container-low transition-colors">
+ <div class="flex items-center gap-space-xs">
+-<span class="material-symbols-outlined text-secondary text-[20px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
++<span class="material-symbols-outlined text-outline text-[20px]" aria-hidden="true">insights</span>
+ <span class="font-body-sm text-body-sm text-on-surface font-medium">Tasa de Cumplimiento Barrial</span>
+ </div>
+-<span class="font-label-sm text-label-sm text-primary font-bold bg-surface-container px-2 py-0.5 rounded">99.2% (Excelente)</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container px-2 py-0.5 rounded font-bold">Sin datos todavía</span>
+ </div>
+ <div class="flex items-center justify-between p-space-xs rounded-lg hover:bg-surface-container-low transition-colors">
+ <div class="flex items-center gap-space-xs">
+-<span class="material-symbols-outlined text-secondary text-[20px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+-<span class="font-body-sm text-body-sm text-on-surface font-medium">Póliza de Daños VeciProtege ($3.000.000 CLP)</span>
++<span class="material-symbols-outlined text-outline text-[20px]" aria-hidden="true">shield</span>
++<span class="font-body-sm text-body-sm text-on-surface font-medium">Póliza de Daños VeciProtege</span>
+ </div>
+-<span class="font-label-sm text-label-sm text-secondary bg-secondary-container/20 px-2 py-0.5 rounded font-bold">Activa</span>
++<span class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container px-2 py-0.5 rounded font-bold">Pendiente de configuración</span>
+ </div>
+ </div>
+ <!-- Official Document Link -->
+ <div class="pt-space-xs">
+ <a class="inline-flex items-center gap-1.5 font-label-md text-label-md text-secondary hover:text-on-secondary-container font-semibold transition-colors" href="INT-00-teryser.html">
+-<span>Ver documento de póliza y certificaciones oficiales</span>
+-<span class="material-symbols-outlined text-[16px]">arrow_forward</span>
++<span>Ver términos del servicio</span>
++<span class="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_forward</span>
+ </a>
+ </div>
+ </div>
+ <!-- Hyperlocal Community Recommendation Snippet -->
+ <div class="bg-surface-container-low rounded-xl p-space-md shadow-sm flex items-start gap-space-sm">
+-<span class="material-symbols-outlined text-secondary text-[24px]">recommend</span>
++<span class="material-symbols-outlined text-secondary text-[24px]" aria-hidden="true">recommend</span>
+ <div class="flex flex-col">
+-<span class="font-label-md text-label-md text-primary font-bold">Recomendado por 68 vecinos verificados</span>
++<span class="font-label-md text-label-md text-primary font-bold">Recomendaciones de vecinos: sin datos disponibles todavía</span>
+ <p class="font-body-sm text-body-sm text-on-surface-variant">
+-              Mantener tus etiquetas al día permite que la Junta de Vecinos de Las Rejas te priorice en llamados comunales.
++              Mantener tus especialidades al día ayuda a que los vecinos te encuentren en las búsquedas.
+             </p>
+ </div>
+ </div>
+@@ -502,97 +460,38 @@
+ <div class="max-w-container-max mx-auto flex flex-col sm:flex-row items-center justify-between gap-space-sm">
+ <!-- Status Meta Sync Text -->
+ <div class="flex items-center gap-space-xs text-on-surface-variant font-body-sm text-body-sm">
+-<span class="w-2 h-2 rounded-full bg-secondary animate-ping"></span>
+-<span>Última sincronización con la red vecinal: <strong>Hoy 11:42 AM</strong></span>
++<span class="w-2 h-2 rounded-full bg-outline" aria-hidden="true"></span>
++<span>Última sincronización con el servidor: <strong id="ultima-sincronizacion">Sin sincronizar</strong></span>
+ </div>
+ <!-- Action Group -->
+ <div class="flex items-center gap-space-sm w-full sm:w-auto justify-end">
+-<button class="px-space-md py-2.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container transition-colors" type="button" data-go="INT-07.html">
++<button class="px-space-md py-2.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container transition-colors" type="button" data-int08-accion="descartar">
+           Descartar cambios
+         </button>
+-<button class="inline-flex items-center gap-1.5 bg-surface-container-low text-on-surface hover:bg-surface-container px-space-md py-2.5 rounded-lg font-label-md text-label-md transition-colors shadow-sm" type="button" data-go="INT-13.html">
+-<span class="material-symbols-outlined text-[18px]">visibility</span>
++<button class="inline-flex items-center gap-1.5 bg-surface-container-low text-on-surface hover:bg-surface-container px-space-md py-2.5 rounded-lg font-label-md text-label-md transition-colors shadow-sm" type="button" data-int08-accion="vista-previa" aria-haspopup="dialog">
++<span class="material-symbols-outlined text-[18px]" aria-hidden="true">visibility</span>
+ <span>Vista Previa</span>
+ </button>
+-<button class="inline-flex items-center gap-1.5 bg-primary text-on-primary hover:bg-primary-container px-space-lg py-2.5 rounded-lg font-label-md text-label-md font-semibold transition-all shadow-md active:scale-[0.98]" type="button" data-toast="Cambios guardados.">
+-<span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
++<button class="inline-flex items-center gap-1.5 bg-primary text-on-primary hover:bg-primary-container px-space-lg py-2.5 rounded-lg font-label-md text-label-md font-semibold transition-all shadow-md active:scale-[0.98]" type="button" data-int08-accion="guardar">
++<span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;" aria-hidden="true">check_circle</span>
+ <span>Guardar Cambios</span>
+ </button>
+ </div>
+ </div>
+ </div>
+ </div>
+-<script>
+-  // Dynamic Character Counter for Professional Bio
+-  const bioInput = document.getElementById('bio-input');
+-  const charCounter = document.getElementById('char-counter');
+-  if (bioInput && charCounter) {
+-    bioInput.addEventListener('input', () => {
+-      const len = bioInput.value.length;
+-      charCounter.textContent = `${len} / 600 caracteres`;
+-      if (len > 550) {
+-        charCounter.classList.add('text-error');
+-        charCounter.classList.remove('text-on-surface-variant');
+-      } else {
+-        charCounter.classList.remove('text-error');
+-        charCounter.classList.add('text-on-surface-variant');
+-      }
+-    });
+-  }
+-
+-  (() => {
+-    const tagsContainer = document.getElementById('tags-container');
+-    const tagInput = document.getElementById('tag-input');
+-    const tagAdd = document.getElementById('tag-add');
+-    if (!tagsContainer || !tagInput || !tagAdd) return;
+-
+-    const chipClass = 'inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high';
+-    const removeClass = 'text-outline hover:text-error flex items-center';
+-
+-    const tagLabels = () => [...tagsContainer.children].map((chip) => chip.firstElementChild.textContent.trim().toLowerCase());
+-
+-    tagsContainer.querySelectorAll(':scope > span > button').forEach((btn) => {
+-      btn.setAttribute('aria-label', `Eliminar ${btn.previousElementSibling.textContent.trim()}`);
+-    });
+-
+-    const addTag = () => {
+-      const value = tagInput.value.replace(/\s+/g, ' ').trim().slice(0, 60);
+-      if (!value) { tagInput.focus(); return; }
+-      if (tagLabels().includes(value.toLowerCase())) { tagInput.select(); return; }
+-
+-      const chip = document.createElement('span');
+-      chip.className = chipClass;
+-      const label = document.createElement('span');
+-      label.textContent = value;
+-      const remove = document.createElement('button');
+-      remove.type = 'button';
+-      remove.className = removeClass;
+-      remove.setAttribute('aria-label', `Eliminar ${value}`);
+-      const icon = document.createElement('span');
+-      icon.className = 'material-symbols-outlined text-[15px]';
+-      icon.textContent = 'close';
+-      remove.appendChild(icon);
+-      chip.append(label, remove);
+-      tagsContainer.appendChild(chip);
+-
+-      tagInput.value = '';
+-      tagInput.focus();
+-    };
+-
+-    tagAdd.addEventListener('click', addTag);
+-    tagInput.addEventListener('keydown', (e) => {
+-      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+-      e.preventDefault();
+-      addTag();
+-    });
+-
+-    tagsContainer.addEventListener('click', (e) => {
+-      const btn = e.target.closest('button');
+-      if (!btn || !tagsContainer.contains(btn)) return;
+-      btn.closest('#tags-container > span')?.remove();
+-    });
+-  })();
+-</script>
++<!-- Vista previa del perfil público (datos actuales del formulario) -->
++<div id="modalVistaPrevia" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="vista-previa-titulo">
++  <div class="modal-card flex flex-col gap-4">
++    <div class="flex items-center justify-between">
++      <h3 id="vista-previa-titulo" class="font-headline-lg text-primary">Vista previa del perfil público</h3>
++      <button type="button" class="text-on-surface-variant hover:text-primary text-xl font-bold" data-vista-cerrar aria-label="Cerrar vista previa">&times;</button>
++    </div>
++    <p data-vista-aviso hidden class="font-body-sm text-body-sm text-on-surface-variant bg-surface-container-low rounded-lg p-3">Incluye cambios que todavía no se han guardado.</p>
++    <dl class="flex flex-col gap-3" data-vista-contenido></dl>
++    <button type="button" class="mt-2 bg-primary text-on-primary font-label-md py-2.5 px-4 rounded-lg hover:opacity-90 transition-opacity" data-vista-cerrar>Cerrar</button>
++  </div>
++</div>
+ </div></main><footer class="w-full bg-surface-container-lowest border-t border-outline-variant/40 py-space-xl"><div class="max-w-container-max mx-auto px-space-lg flex flex-col md:flex-row items-center justify-between gap-space-md"><div class="flex items-center gap-space-sm"><span class="font-body-sm text-body-sm text-on-surface-variant">© 2026 VeciRed Marketplace. Conexión local confiable.</span></div><nav class="flex flex-wrap items-center justify-center gap-space-md" data-active-classes="text-on-surface font-semibold"><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="terminos-de-servicio" href="INT-00-teryser.html">Términos de Servicio</a><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="politica-de-privacidad" href="INT-00-poldepri.html">Política de Privacidad</a><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="proteccion-de-datos" href="INT-00-prodeda.html">Protección de Datos</a><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="centro-de-ayuda" href="INT-00-cendeayu.html">Centro de Ayuda</a></nav></div></footer>
+ 
+ <!-- Banner compartido (replicado desde INT-01) -->
+diff --git a/public/INT-13.html b/public/INT-13.html
+index a144b3e..1c9a8ed 100644
+--- a/public/INT-13.html
++++ b/public/INT-13.html
+@@ -5,6 +5,7 @@
+ <link rel="stylesheet" href="vecired.css"/>
+ <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="" defer></script>
+ <script src="vecired.js" defer></script>
++<script src="int-13.js" defer></script>
+ </head><body class="bg-surface font-body-md text-body-md text-on-surface antialiased"><header class="fixed top-0 left-0 right-0 z-50 bg-surface-container-lowest border-b border-outline-variant/40 shadow-[0_1px_8px_rgba(15,41,66,0.04)]"><div class="h-16 max-w-container-max mx-auto px-space-lg flex items-center justify-between gap-space-md"><div class="flex items-center gap-space-md"><div class="flex items-center gap-space-xs"><span class="material-symbols-outlined text-secondary text-[32px]" aria-hidden="true">hub</span><span class="font-headline-sm text-headline-sm text-primary tracking-tight">VeciRed</span></div><div class="hidden lg:flex items-center gap-space-2xs bg-surface-container-low border border-outline-variant/60 rounded-full px-space-sm py-1"><span class="material-symbols-outlined text-secondary text-[16px]">location_on</span><span class="font-label-sm text-label-sm text-secondary uppercase">Tu Barrio:</span><span id="spanUbicacion" class="font-label-sm text-label-sm text-on-surface font-semibold">Santiago Centro / Barrio Lastarria</span></div></div><nav class="hidden md:flex items-center gap-space-lg" data-active-classes="text-primary font-bold border-b-2 border-primary">
+   <a id="btnComoFunciona" class="font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors pb-1 cursor-pointer" data-path="como-funciona" href="INT-01.html">Cómo funciona</a>
+ 
+@@ -519,6 +520,8 @@ document.addEventListener('DOMContentLoaded', function () {
+   }
+   var params = new URLSearchParams(window.location.search);
+   var requested = params.get('profile') || '';
++  // Los perfiles reales (id numérico de MariaDB) los pinta int-13.js.
++  if (/^\d+$/.test(requested)) return;
+   var user = window.VeciRed && window.VeciRed.users ? window.VeciRed.users.current() : null;
+   var profile = profiles[requested];
+   if (!profile && user && user.rol === 'tech') {
+@@ -808,6 +811,12 @@ document.addEventListener('DOMContentLoaded', function () {
+     });
+   }
+ 
++  // Perfiles reales (id numérico de MariaDB): int-13.js reemplaza las opiniones de
++  // ejemplo, ajusta "Todas (0)" y quita "Ver más". Los filtros de abajo solo aplican
++  // a los perfiles de demostración; en un perfil real mostrarían un segundo aviso.
++  var perfilSolicitado = new URLSearchParams(window.location.search).get('profile') || '';
++  if (/^\d+$/.test(perfilSolicitado)) return;
++
+   var heading = Array.from(document.querySelectorAll('h2')).find(function (el) {
+     return el.textContent.indexOf('Opiniones de Vecinos Reales') !== -1;
+   });
+diff --git a/public/INT-14.html b/public/INT-14.html
+index 2004416..0a9003a 100644
+--- a/public/INT-14.html
++++ b/public/INT-14.html
+@@ -1396,6 +1396,8 @@ document.addEventListener('DOMContentLoaded', function () {
+   textarea.addEventListener('input', function(){ textarea.dataset.userEdited='true'; });
+   updateCounter();
+   refreshCategory();
++  // Sincroniza radios, selector y estado visual con el destino recibido por URL
++  // (una sola vez, al final, cuando la categoría ya está resuelta).
+   updateDestinationUI();
+ });
+ </script>
+diff --git a/public/int-08.js b/public/int-08.js
+new file mode 100644
+index 0000000..ad8448f
+--- /dev/null
++++ b/public/int-08.js
+@@ -0,0 +1,756 @@
++/*
++ * INT-08 - Editar Perfil Profesional.
++ * Carga y edición del perfil del profesional autenticado contra FastAPI (Railway).
++ * Depende de window.VeciRed (vecired.js), que debe cargarse antes que este archivo.
++ *
++ * Contrato del backend (backend/main.py):
++ *   GET  /profesionales/me/perfil   -> perfil del usuario dueño del token
++ *   PUT  /profesionales/me/perfil   -> guarda los campos editables y devuelve el perfil actualizado
++ *   Ambas rutas reciben "Authorization: Bearer <token>" y nunca un id de usuario en la URL.
++ */
++(function () {
++  'use strict';
++
++  var PERFIL_PATH = '/profesionales/me/perfil';
++  var RADIOS_PERMITIDOS = [3, 5, 8, 10];
++  var LIMITES = { alias: 100, descripcion: 600, etiqueta: 40, etiquetas: 15, tarifaMax: 5000000 };
++  var ESTADOS_VERIFICADOS = ['verificado', 'validado', 'aprobado'];
++
++  var VR = window.VeciRed;
++  if (!VR || !VR.API_BASE) return;
++  // Producción o staging según el dominio; lo decide vecired.js.
++  var API_BASE = VR.API_BASE;
++
++  var $ = function (id) { return document.getElementById(id); };
++
++  var el = {
++    estadoSync: $('estado-sincronizacion'),
++    estadoSyncIcono: $('estado-sincronizacion-icono'),
++    avisoCuenta: $('aviso-cuenta'),
++    selloHeader: $('sello-verificado'),
++    selloAvatar: $('sello-avatar'),
++    nombreLegal: $('nombre-legal'),
++    alias: $('alias-input'),
++    especialidad: $('specialty-select'),
++    descripcion: $('bio-input'),
++    contador: $('char-counter'),
++    tarifaVisita: $('tarifa-visita'),
++    tarifaUrgencia: $('tarifa-urgencia'),
++    certificaciones: $('lista-certificaciones'),
++    tags: $('tags-container'),
++    tagInput: $('tag-input'),
++    tagAgregar: $('tag-agregar'),
++    mostrarWhatsapp: $('pref-whatsapp'),
++    mostrarCorreo: $('pref-correo'),
++    alertasUrgencia: $('pref-urgencias'),
++    origenPreferencias: $('origen-preferencias'),
++    radios: $('selector-radio'),
++    radarExterior: $('radar-label-exterior'),
++    radarMedio: $('radar-label-medio'),
++    radarInterior: $('radar-label-interior'),
++    alcanceRadio: $('alcance-radio'),
++    centroOperaciones: $('centro-operaciones'),
++    verificacionIdentidad: $('estado-verificacion-identidad'),
++    ultimaSync: $('ultima-sincronizacion'),
++    errores: $('errores-formulario'),
++    modalVista: $('modalVistaPrevia')
++  };
++
++  var estado = {
++    modo: 'none',
++    snapshot: null,
++    etiquetas: [],
++    radio: null,
++    cargadoDesdeServidor: false,
++    guardando: false
++  };
++
++  /* ---------- Sesión y autenticación ---------- */
++
++  function usuarioActual() { return VR.users.current(); }
++
++  // Las cuentas de demostración viven solo en este navegador y nunca deben consultar Railway.
++  function modoCuenta(u) {
++    if (!u) return 'none';
++    if (u.rol !== 'tech') return 'not-tech';
++    var id = String(u.id == null ? '' : u.id);
++    if (u.demo || id.indexOf('seed-') === 0) return 'demo';
++    if (/^\d+$/.test(id)) return 'railway';
++    return 'local';
++  }
++
++  // FastAPI emite el token en POST /login; vecired.js lo guarda solo en sessionStorage ("vecired:token").
++  function tokenSesion() {
++    var t = VR.store.get('token');
++    return typeof t === 'string' && t.length > 0 ? t : null;
++  }
++
++  function solicitudPerfil(method, body) {
++    var token = tokenSesion();
++    if (!token) return Promise.reject({ tipo: 'sin-token' });
++    var opciones = {
++      method: method,
++      headers: { 'Accept': 'application/json', 'Authorization': 'Bearer ' + token },
++      cache: 'no-store'
++    };
++    if (body) {
++      opciones.headers['Content-Type'] = 'application/json';
++      opciones.body = JSON.stringify(body);
++    }
++    return fetch(API_BASE + PERFIL_PATH, opciones).then(function (res) {
++      if (res.status === 401 || res.status === 403) throw { tipo: 'no-autorizado', status: res.status };
++      if (res.status === 404 || res.status === 405 || res.status === 501) throw { tipo: 'sin-endpoint', status: res.status };
++      return res.json().catch(function () { return null; }).then(function (data) {
++        if (!res.ok) throw { tipo: 'servidor', status: res.status, detalle: data && data.detail };
++        if (!data || typeof data !== 'object') throw { tipo: 'respuesta-invalida', status: res.status };
++        return data;
++      });
++    }, function () { throw { tipo: 'red' }; });
++  }
++
++  /* ---------- Normalización de datos ---------- */
++
++  function aBool(v, porDefecto) {
++    if (v === undefined || v === null) return porDefecto;
++    return v === true || v === 1 || v === '1';
++  }
++
++  function aEntero(v) {
++    if (v === undefined || v === null || v === '') return null;
++    var n = Number(v);
++    return Number.isFinite(n) ? Math.round(n) : null;
++  }
++
++  function perfilVacio() {
++    return {
++      nombre_legal: '',
++      nombre_publico: '',
++      especialidad: '',
++      descripcion: '',
++      tarifa_visita: null,
++      tarifa_urgencia: null,
++      radio_cobertura_km: null,
++      etiquetas: [],
++      certificaciones: [],
++      // Valores por defecto de las tablas privacidad_profesional y notificaciones_profesional.
++      mostrar_whatsapp: false,
++      ocultar_correo: true,
++      alertas_urgencia: false,
++      estado_verificacion: null,
++      barrio: ''
++    };
++  }
++
++  function perfilDesdeServidor(data) {
++    var p = perfilVacio();
++    var priv = data.privacidad || {};
++    var notif = data.notificaciones || {};
++    p.nombre_legal = data.nombre_legal || data.nombre || '';
++    p.nombre_publico = data.nombre_publico || '';
++    p.especialidad = data.especialidad || '';
++    p.descripcion = data.descripcion || '';
++    p.tarifa_visita = aEntero(data.tarifa_visita);
++    p.tarifa_urgencia = aEntero(data.tarifa_urgencia);
++    var radio = aEntero(data.radio_cobertura_km);
++    p.radio_cobertura_km = RADIOS_PERMITIDOS.indexOf(radio) !== -1 ? radio : null;
++    p.etiquetas = (Array.isArray(data.etiquetas) ? data.etiquetas : [])
++      .map(function (t) { return typeof t === 'string' ? t : (t && t.etiqueta) || ''; })
++      .filter(Boolean);
++    // Solo campos públicos de la certificación: nada de RUT, referencias ni rutas de archivos.
++    p.certificaciones = (Array.isArray(data.certificaciones) ? data.certificaciones : []).map(function (c) {
++      return {
++        nombre: (c && c.nombre) || '',
++        institucion: (c && c.institucion) || '',
++        estado: ['pendiente', 'validado', 'rechazado'].indexOf(c && c.estado) !== -1 ? c.estado : 'pendiente',
++        fecha_vencimiento: (c && c.fecha_vencimiento) || ''
++      };
++    }).filter(function (c) { return c.nombre; });
++    p.mostrar_whatsapp = aBool(priv.mostrar_whatsapp, false);
++    p.ocultar_correo = aBool(priv.ocultar_correo, true);
++    p.alertas_urgencia = aBool(notif.alertas_urgencia, false);
++    p.estado_verificacion = data.estado_verificacion || null;
++    p.barrio = data.barrio || '';
++    return p;
++  }
++
++  // Sin perfil del servidor solo se usan los datos básicos que ya trae la sesión.
++  function perfilDesdeSesion(u) {
++    var p = perfilVacio();
++    p.nombre_legal = u.nombre || '';
++    p.nombre_publico = u.aliasPublico || '';
++    p.especialidad = (u.verificacion && u.verificacion.especialidad) || (u.oficios && u.oficios[0]) || '';
++    p.barrio = u.barrio || '';
++    // El estado de verificación del login proviene de perfiles_profesional; el de las demos es local y no cuenta.
++    p.estado_verificacion = estado.modo === 'railway' && u.verificacion ? u.verificacion.estado || null : null;
++    return p;
++  }
++
++  /* ---------- Formato ---------- */
++
++  function formatoCLP(n) {
++    return n == null ? '' : n.toLocaleString('es-CL');
++  }
++
++  function leerCLP(input) {
++    var digitos = String(input.value || '').replace(/[^\d]/g, '');
++    return digitos ? Number(digitos) : null;
++  }
++
++  function formatoKm(n) {
++    return n.toLocaleString('es-CL', { maximumFractionDigits: 1 }) + ' km';
++  }
++
++  function horaActual() {
++    return new Date().toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' });
++  }
++
++  /* ---------- Estado visual ---------- */
++
++  function mostrarEstado(texto, tono) {
++    if (!el.estadoSync) return;
++    el.estadoSync.textContent = texto;
++    var contenedor = el.estadoSync.parentElement;
++    contenedor.classList.remove('text-secondary', 'text-error', 'text-on-surface-variant');
++    contenedor.classList.add(tono === 'ok' ? 'text-secondary' : tono === 'error' ? 'text-error' : 'text-on-surface-variant');
++    if (el.estadoSyncIcono) {
++      el.estadoSyncIcono.textContent = tono === 'ok' ? 'cloud_done' : tono === 'error' ? 'cloud_off' : 'cloud_sync';
++    }
++  }
++
++  function mostrarAviso(texto) {
++    if (!el.avisoCuenta) return;
++    el.avisoCuenta.hidden = !texto;
++    var cuerpo = el.avisoCuenta.querySelector('[data-aviso-texto]');
++    if (cuerpo) cuerpo.textContent = texto || '';
++  }
++
++  function textoEstadoVerificacion(valor) {
++    if (!valor) return 'Pendiente de configuración';
++    var v = String(valor).toLowerCase();
++    if (ESTADOS_VERIFICADOS.indexOf(v) !== -1) return 'Aprobado';
++    if (v === 'rechazado') return 'Rechazado';
++    return 'Pendiente de revisión';
++  }
++
++  function aplicarVerificacion(p) {
++    var verificado = !!p.estado_verificacion && ESTADOS_VERIFICADOS.indexOf(String(p.estado_verificacion).toLowerCase()) !== -1;
++    if (el.selloHeader) el.selloHeader.hidden = !verificado;
++    if (el.selloAvatar) el.selloAvatar.hidden = !verificado;
++    if (el.verificacionIdentidad) el.verificacionIdentidad.textContent = textoEstadoVerificacion(p.estado_verificacion);
++  }
++
++  /* ---------- Render del formulario ---------- */
++
++  function seleccionarEspecialidad(valor) {
++    var select = el.especialidad;
++    if (!select) return;
++    Array.prototype.slice.call(select.querySelectorAll('option[data-dinamica]')).forEach(function (o) { o.remove(); });
++    if (!valor) { select.value = ''; return; }
++    var objetivo = valor.trim().toLowerCase();
++    var coincide = Array.prototype.find.call(select.options, function (o) {
++      var texto = String(o.value || o.text).trim().toLowerCase();
++      return texto === objetivo || (texto.indexOf(objetivo) === 0 && /[\s,\/&]/.test(texto.charAt(objetivo.length)));
++    });
++    if (!coincide) {
++      coincide = new Option(valor, valor);
++      coincide.setAttribute('data-dinamica', '');
++      select.add(coincide);
++    }
++    select.value = coincide.value;
++  }
++
++  function actualizarContador() {
++    if (!el.descripcion || !el.contador) return;
++    var len = el.descripcion.value.length;
++    el.contador.textContent = len + ' / ' + LIMITES.descripcion + ' caracteres';
++    el.contador.classList.toggle('text-error', len > LIMITES.descripcion - 50);
++    el.contador.classList.toggle('text-on-surface-variant', len <= LIMITES.descripcion - 50);
++  }
++
++  function renderEtiquetas() {
++    if (!el.tags) return;
++    el.tags.textContent = '';
++    if (!estado.etiquetas.length) {
++      var vacio = document.createElement('span');
++      vacio.className = 'font-body-sm text-body-sm text-on-surface-variant';
++      vacio.textContent = 'Aún no has agregado especialidades.';
++      el.tags.appendChild(vacio);
++      return;
++    }
++    estado.etiquetas.forEach(function (texto, i) {
++      var chip = document.createElement('span');
++      chip.className = 'inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high';
++      var etiqueta = document.createElement('span');
++      etiqueta.textContent = texto;
++      var quitar = document.createElement('button');
++      quitar.type = 'button';
++      quitar.className = 'text-outline hover:text-error flex items-center';
++      quitar.setAttribute('aria-label', 'Quitar especialidad ' + texto);
++      quitar.innerHTML = '<span class="material-symbols-outlined text-[15px]" aria-hidden="true">close</span>';
++      quitar.addEventListener('click', function () {
++        estado.etiquetas.splice(i, 1);
++        renderEtiquetas();
++        marcarCambios();
++      });
++      chip.appendChild(etiqueta);
++      chip.appendChild(quitar);
++      el.tags.appendChild(chip);
++    });
++  }
++
++  function agregarEtiqueta() {
++    var texto = (el.tagInput.value || '').trim().replace(/\s+/g, ' ');
++    if (!texto) return;
++    if (texto.length > LIMITES.etiqueta) {
++      VR.toast('Cada especialidad puede tener hasta ' + LIMITES.etiqueta + ' caracteres.');
++      return;
++    }
++    if (estado.etiquetas.length >= LIMITES.etiquetas) {
++      VR.toast('Puedes registrar hasta ' + LIMITES.etiquetas + ' especialidades.');
++      return;
++    }
++    var repetida = estado.etiquetas.some(function (t) { return t.toLowerCase() === texto.toLowerCase(); });
++    if (repetida) {
++      VR.toast('Esa especialidad ya está en tu perfil.');
++      return;
++    }
++    estado.etiquetas.push(texto);
++    el.tagInput.value = '';
++    renderEtiquetas();
++    marcarCambios();
++  }
++
++  var CLASES_ESTADO_CERT = {
++    validado: { texto: 'Validado', clase: 'text-secondary bg-secondary-container/20', icono: 'verified' },
++    pendiente: { texto: 'Pendiente', clase: 'text-on-surface-variant bg-surface-container', icono: 'schedule' },
++    rechazado: { texto: 'Rechazado', clase: 'text-error bg-error-container/60', icono: 'cancel' }
++  };
++
++  function renderCertificaciones(lista) {
++    if (!el.certificaciones) return;
++    el.certificaciones.textContent = '';
++    if (!lista.length) {
++      var vacio = document.createElement('p');
++      vacio.className = 'font-body-sm text-body-sm text-on-surface-variant p-space-sm bg-surface-container-low rounded-lg';
++      vacio.textContent = 'Sin certificaciones registradas.';
++      el.certificaciones.appendChild(vacio);
++      return;
++    }
++    lista.forEach(function (c) {
++      var info = CLASES_ESTADO_CERT[c.estado] || CLASES_ESTADO_CERT.pendiente;
++      var item = document.createElement('li');
++      item.className = 'flex items-center justify-between gap-space-sm p-space-sm bg-surface-container-low rounded-lg';
++      var izquierda = document.createElement('div');
++      izquierda.className = 'flex items-start gap-space-xs min-w-0';
++      izquierda.innerHTML = '<span class="material-symbols-outlined text-secondary text-[20px]" aria-hidden="true">workspace_premium</span>';
++      var textos = document.createElement('div');
++      textos.className = 'flex flex-col min-w-0';
++      var nombre = document.createElement('span');
++      nombre.className = 'font-body-md text-body-md text-primary font-medium truncate';
++      nombre.textContent = c.nombre;
++      textos.appendChild(nombre);
++      var detalle = [c.institucion, c.fecha_vencimiento ? 'Vence: ' + c.fecha_vencimiento : ''].filter(Boolean).join(' · ');
++      if (detalle) {
++        var sub = document.createElement('span');
++        sub.className = 'font-body-sm text-body-sm text-on-surface-variant truncate';
++        sub.textContent = detalle;
++        textos.appendChild(sub);
++      }
++      izquierda.appendChild(textos);
++      var chip = document.createElement('span');
++      chip.className = 'shrink-0 inline-flex items-center gap-1 font-label-sm text-label-sm px-2 py-0.5 rounded font-bold ' + info.clase;
++      chip.innerHTML = '<span class="material-symbols-outlined text-[13px]" aria-hidden="true">' + info.icono + '</span>';
++      chip.appendChild(document.createTextNode(info.texto));
++      item.appendChild(izquierda);
++      item.appendChild(chip);
++      el.certificaciones.appendChild(item);
++    });
++  }
++
++  function aplicarRadio(km) {
++    estado.radio = RADIOS_PERMITIDOS.indexOf(km) !== -1 ? km : null;
++    if (el.radios) {
++      Array.prototype.forEach.call(el.radios.querySelectorAll('[data-radio-km]'), function (btn) {
++        var activo = Number(btn.getAttribute('data-radio-km')) === estado.radio;
++        btn.setAttribute('aria-checked', activo ? 'true' : 'false');
++        btn.tabIndex = activo || (estado.radio === null && btn === el.radios.querySelector('[data-radio-km]')) ? 0 : -1;
++        btn.classList.toggle('bg-primary', activo);
++        btn.classList.toggle('text-on-primary', activo);
++        btn.classList.toggle('font-bold', activo);
++        btn.classList.toggle('shadow-sm', activo);
++        btn.classList.toggle('text-on-surface', !activo);
++        btn.classList.toggle('hover:bg-surface-container-highest', !activo);
++      });
++    }
++    var r = estado.radio;
++    if (el.radarExterior) el.radarExterior.textContent = r ? formatoKm(r) + ' (Límite Máx.)' : 'Radio no especificado';
++    if (el.radarMedio) el.radarMedio.textContent = r ? formatoKm(r * 0.66) : '';
++    if (el.radarInterior) el.radarInterior.textContent = r ? formatoKm(r * 0.33) : '';
++    if (el.alcanceRadio) el.alcanceRadio.textContent = r ? formatoKm(r) : 'tu radio (no especificado)';
++  }
++
++  function rellenar(p) {
++    if (el.nombreLegal) {
++      el.nombreLegal.value = p.nombre_legal || 'Pendiente de completar';
++      el.nombreLegal.classList.toggle('italic', !p.nombre_legal);
++    }
++    el.alias.value = p.nombre_publico;
++    el.alias.placeholder = 'Pendiente de completar';
++    seleccionarEspecialidad(p.especialidad);
++    el.descripcion.value = p.descripcion;
++    el.descripcion.placeholder = 'Pendiente de completar. Describe tu experiencia, garantías y zona de trabajo.';
++    actualizarContador();
++    el.tarifaVisita.value = formatoCLP(p.tarifa_visita);
++    el.tarifaVisita.placeholder = 'No especificada';
++    el.tarifaUrgencia.value = formatoCLP(p.tarifa_urgencia);
++    el.tarifaUrgencia.placeholder = 'No especificada';
++    estado.etiquetas = p.etiquetas.slice();
++    renderEtiquetas();
++    renderCertificaciones(p.certificaciones);
++    el.mostrarWhatsapp.checked = p.mostrar_whatsapp;
++    el.mostrarCorreo.checked = !p.ocultar_correo;
++    el.alertasUrgencia.checked = p.alertas_urgencia;
++    if (el.origenPreferencias) {
++      el.origenPreferencias.hidden = estado.cargadoDesdeServidor;
++    }
++    aplicarRadio(p.radio_cobertura_km);
++    if (el.centroOperaciones) el.centroOperaciones.textContent = p.barrio || 'No especificada';
++    aplicarVerificacion(p);
++    limpiarErrores();
++  }
++
++  /* ---------- Lectura y validación ---------- */
++
++  function recolectar() {
++    return {
++      nombre_publico: el.alias.value.trim(),
++      especialidad: el.especialidad.value.trim(),
++      descripcion: el.descripcion.value.trim(),
++      tarifa_visita: leerCLP(el.tarifaVisita),
++      tarifa_urgencia: leerCLP(el.tarifaUrgencia),
++      radio_cobertura_km: estado.radio,
++      etiquetas: estado.etiquetas.slice(),
++      privacidad: {
++        mostrar_whatsapp: el.mostrarWhatsapp.checked,
++        ocultar_correo: !el.mostrarCorreo.checked
++      },
++      notificaciones: {
++        alertas_urgencia: el.alertasUrgencia.checked
++      }
++    };
++  }
++
++  function editablesDe(p) {
++    return {
++      nombre_publico: p.nombre_publico,
++      especialidad: p.especialidad,
++      descripcion: p.descripcion,
++      tarifa_visita: p.tarifa_visita,
++      tarifa_urgencia: p.tarifa_urgencia,
++      radio_cobertura_km: p.radio_cobertura_km,
++      etiquetas: p.etiquetas.slice(),
++      privacidad: { mostrar_whatsapp: p.mostrar_whatsapp, ocultar_correo: p.ocultar_correo },
++      notificaciones: { alertas_urgencia: p.alertas_urgencia }
++    };
++  }
++
++  function validar(datos) {
++    var errores = [];
++    if (!datos.nombre_publico) errores.push({ campo: el.alias, texto: 'Ingresa tu nombre comercial o alias.' });
++    else if (datos.nombre_publico.length > LIMITES.alias) errores.push({ campo: el.alias, texto: 'El alias puede tener hasta ' + LIMITES.alias + ' caracteres.' });
++    if (!datos.especialidad) errores.push({ campo: el.especialidad, texto: 'Selecciona tu especialidad principal.' });
++    if (datos.descripcion.length > LIMITES.descripcion) errores.push({ campo: el.descripcion, texto: 'La descripción puede tener hasta ' + LIMITES.descripcion + ' caracteres.' });
++    [[datos.tarifa_visita, el.tarifaVisita, 'visita'], [datos.tarifa_urgencia, el.tarifaUrgencia, 'urgencia']].forEach(function (t) {
++      if (t[0] !== null && (t[0] <= 0 || t[0] > LIMITES.tarifaMax)) {
++        errores.push({ campo: t[1], texto: 'La tarifa de ' + t[2] + ' debe estar entre $1 y $' + formatoCLP(LIMITES.tarifaMax) + ' CLP.' });
++      }
++    });
++    if (datos.radio_cobertura_km !== null && RADIOS_PERMITIDOS.indexOf(datos.radio_cobertura_km) === -1) {
++      errores.push({ campo: el.radios, texto: 'El radio de cobertura debe ser 3, 5, 8 o 10 km.' });
++    }
++    if (datos.etiquetas.length > LIMITES.etiquetas) errores.push({ campo: el.tagInput, texto: 'Puedes registrar hasta ' + LIMITES.etiquetas + ' especialidades.' });
++    return errores;
++  }
++
++  function limpiarErrores() {
++    document.querySelectorAll('[data-int08-invalido]').forEach(function (campo) {
++      campo.removeAttribute('aria-invalid');
++      campo.removeAttribute('data-int08-invalido');
++      campo.classList.remove('ring-2', 'ring-error');
++    });
++    if (el.errores) { el.errores.hidden = true; el.errores.textContent = ''; }
++  }
++
++  function mostrarErrores(errores) {
++    limpiarErrores();
++    if (!el.errores) return;
++    var titulo = document.createElement('p');
++    titulo.className = 'font-label-md text-label-md font-bold';
++    titulo.textContent = 'Revisa los siguientes campos antes de guardar:';
++    var lista = document.createElement('ul');
++    lista.className = 'list-disc pl-5 font-body-sm text-body-sm';
++    errores.forEach(function (e) {
++      var li = document.createElement('li');
++      li.textContent = e.texto;
++      lista.appendChild(li);
++      if (e.campo) {
++        e.campo.setAttribute('aria-invalid', 'true');
++        e.campo.setAttribute('data-int08-invalido', '');
++        e.campo.classList.add('ring-2', 'ring-error');
++      }
++    });
++    el.errores.appendChild(titulo);
++    el.errores.appendChild(lista);
++    el.errores.hidden = false;
++    if (errores[0].campo && errores[0].campo.focus) errores[0].campo.focus();
++  }
++
++  function hayCambios() {
++    if (!estado.snapshot) return false;
++    return JSON.stringify(recolectar()) !== JSON.stringify(editablesDe(estado.snapshot));
++  }
++
++  function marcarCambios() {
++    if (!estado.snapshot || estado.guardando) return;
++    if (hayCambios()) mostrarEstado('Tienes cambios sin guardar', 'neutral');
++    else mostrarEstado(estado.cargadoDesdeServidor ? 'Sin cambios pendientes' : 'Datos de la sesión: perfil completo pendiente del servidor', estado.cargadoDesdeServidor ? 'ok' : 'neutral');
++  }
++
++  /* ---------- Acciones ---------- */
++
++  function bloquearGuardado(bloqueado) {
++    document.querySelectorAll('[data-int08-accion="guardar"]').forEach(function (b) {
++      b.disabled = bloqueado;
++      b.setAttribute('aria-busy', bloqueado ? 'true' : 'false');
++      b.classList.toggle('opacity-60', bloqueado);
++    });
++  }
++
++  function guardar() {
++    if (estado.guardando) return;
++    var datos = recolectar();
++    var errores = validar(datos);
++    if (errores.length) {
++      mostrarErrores(errores);
++      mostrarEstado('Hay campos con errores', 'error');
++      return;
++    }
++    limpiarErrores();
++
++    if (estado.modo === 'demo' || estado.modo === 'local') {
++      VR.toast('Cuenta de demostración local: los cambios no se envían a Railway.');
++      mostrarEstado('No guardado: cuenta de demostración local', 'neutral');
++      return;
++    }
++    if (estado.modo !== 'railway') {
++      VR.toast('Inicia sesión como profesional para guardar tu perfil.');
++      return;
++    }
++    if (!tokenSesion()) {
++      VR.toast('No se guardó: vuelve a iniciar sesión para continuar.');
++      mostrarEstado('No guardado: tu sesión necesita renovarse', 'error');
++      return;
++    }
++
++    estado.guardando = true;
++    bloquearGuardado(true);
++    mostrarEstado('Guardando en el servidor…', 'neutral');
++    solicitudPerfil('PUT', datos).then(function (data) {
++      // Solo se confirma el guardado con el perfil que devuelve el servidor.
++      estado.cargadoDesdeServidor = true;
++      estado.snapshot = perfilDesdeServidor(data);
++      rellenar(estado.snapshot);
++      var hora = horaActual();
++      if (el.ultimaSync) el.ultimaSync.textContent = 'Hoy ' + hora;
++      mostrarEstado('Cambios guardados a las ' + hora, 'ok');
++      VR.toast('Cambios guardados.');
++    }).catch(function (err) {
++      mostrarEstado(mensajeError(err, 'guardar'), 'error');
++      VR.toast(mensajeError(err, 'guardar'));
++    }).then(function () {
++      estado.guardando = false;
++      bloquearGuardado(false);
++    });
++  }
++
++  function descartar() {
++    if (!estado.snapshot) return;
++    rellenar(estado.snapshot);
++    marcarCambios();
++    VR.toast('Se restauraron los últimos datos cargados.');
++  }
++
++  function mensajeError(err, accion) {
++    var verbo = accion === 'guardar' ? 'guardar' : 'cargar';
++    switch (err && err.tipo) {
++      case 'sin-token': return 'No se pudo ' + verbo + ': vuelve a iniciar sesión.';
++      case 'no-autorizado': return 'Tu sesión no es válida o expiró. Vuelve a iniciar sesión.';
++      case 'sin-endpoint': return 'No se pudo ' + verbo + ': la ruta del perfil aún no existe en el backend.';
++      case 'red': return 'No se pudo conectar con el servidor de VeciRed.';
++      case 'respuesta-invalida': return 'El servidor respondió con un formato inesperado.';
++      default: return (err && err.detalle) || 'El servidor no pudo ' + verbo + ' el perfil.';
++    }
++  }
++
++  /* ---------- Vista previa ---------- */
++
++  function filaVista(titulo, valor) {
++    var fila = document.createElement('div');
++    fila.className = 'flex flex-col gap-0.5';
++    var t = document.createElement('dt');
++    t.className = 'font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider';
++    t.textContent = titulo;
++    var v = document.createElement('dd');
++    v.className = 'font-body-md text-body-md text-on-surface';
++    v.textContent = valor;
++    fila.appendChild(t);
++    fila.appendChild(v);
++    return fila;
++  }
++
++  function abrirVistaPrevia() {
++    if (!el.modalVista) return;
++    var d = recolectar();
++    var contenido = el.modalVista.querySelector('[data-vista-contenido]');
++    contenido.textContent = '';
++    contenido.appendChild(filaVista('Nombre comercial', d.nombre_publico || 'Pendiente de completar'));
++    contenido.appendChild(filaVista('Especialidad principal', d.especialidad || 'No especificada'));
++    contenido.appendChild(filaVista('Descripción', d.descripcion || 'Pendiente de completar'));
++    contenido.appendChild(filaVista('Tarifa de visita', d.tarifa_visita != null ? '$' + formatoCLP(d.tarifa_visita) + ' CLP' : 'No especificada'));
++    contenido.appendChild(filaVista('Tarifa de urgencia', d.tarifa_urgencia != null ? '$' + formatoCLP(d.tarifa_urgencia) + ' CLP' : 'No especificada'));
++    contenido.appendChild(filaVista('Radio de cobertura', d.radio_cobertura_km ? formatoKm(d.radio_cobertura_km) : 'No especificado'));
++    contenido.appendChild(filaVista('Especialidades', d.etiquetas.length ? d.etiquetas.join(', ') : 'Aún no has agregado especialidades'));
++    contenido.appendChild(filaVista('Atiende urgencias', d.notificaciones.alertas_urgencia ? 'Sí' : 'No'));
++    var aviso = el.modalVista.querySelector('[data-vista-aviso]');
++    if (aviso) aviso.hidden = !hayCambios();
++    el.modalVista.style.display = 'flex';
++    var cerrar = el.modalVista.querySelector('[data-vista-cerrar]');
++    if (cerrar) cerrar.focus();
++  }
++
++  function cerrarVistaPrevia() {
++    if (el.modalVista) el.modalVista.style.display = 'none';
++  }
++
++  /* ---------- Carga inicial ---------- */
++
++  function inicializarConPerfil(p, fuenteServidor) {
++    estado.cargadoDesdeServidor = fuenteServidor;
++    estado.snapshot = p;
++    rellenar(p);
++    marcarCambios();
++  }
++
++  function cargar() {
++    var u = usuarioActual();
++    estado.modo = modoCuenta(u);
++
++    if (estado.modo === 'none' || estado.modo === 'not-tech') {
++      inicializarConPerfil(perfilVacio(), false);
++      mostrarAviso(estado.modo === 'none'
++        ? 'No hay una sesión iniciada. Inicia sesión con tu cuenta profesional para ver y editar tu perfil.'
++        : 'Esta pantalla es solo para cuentas profesionales.');
++      mostrarEstado('Sin sesión profesional', 'error');
++      return;
++    }
++
++    if (estado.modo === 'demo' || estado.modo === 'local') {
++      inicializarConPerfil(perfilDesdeSesion(u), false);
++      mostrarAviso('Cuenta de demostración local: se muestran solo los datos guardados en este navegador. Esta cuenta no consulta ni modifica perfiles de Railway.');
++      mostrarEstado('Modo demostración local', 'neutral');
++      return;
++    }
++
++    // Cuenta real de Railway.
++    var base = perfilDesdeSesion(u);
++    if (!tokenSesion()) {
++      inicializarConPerfil(base, false);
++      mostrarAviso('Tu sesión se inició antes de esta actualización o en otra pestaña. Cierra sesión y vuelve a ingresar para cargar y guardar tu perfil completo.');
++      mostrarEstado('Vuelve a iniciar sesión para cargar tu perfil', 'neutral');
++      return;
++    }
++
++    inicializarConPerfil(base, false);
++    mostrarEstado('Cargando perfil desde el servidor…', 'neutral');
++    solicitudPerfil('GET').then(function (data) {
++      inicializarConPerfil(perfilDesdeServidor(data), true);
++      mostrarAviso('');
++      if (el.ultimaSync) el.ultimaSync.textContent = 'Hoy ' + horaActual();
++    }).catch(function (err) {
++      mostrarAviso(mensajeError(err, 'cargar') + ' Se muestran solo los datos básicos de tu sesión.');
++      mostrarEstado(mensajeError(err, 'cargar'), 'error');
++      if (err && err.tipo === 'no-autorizado') VR.store.set('token', null);
++    });
++  }
++
++  /* ---------- Eventos ---------- */
++
++  function conectarEventos() {
++    document.querySelectorAll('[data-int08-accion]').forEach(function (btn) {
++      var accion = btn.getAttribute('data-int08-accion');
++      btn.addEventListener('click', function (e) {
++        e.preventDefault();
++        if (accion === 'guardar') guardar();
++        else if (accion === 'descartar') descartar();
++        else if (accion === 'vista-previa') abrirVistaPrevia();
++      });
++    });
++
++    [el.alias, el.especialidad, el.descripcion, el.tarifaVisita, el.tarifaUrgencia,
++      el.mostrarWhatsapp, el.mostrarCorreo, el.alertasUrgencia].forEach(function (campo) {
++      if (!campo) return;
++      campo.addEventListener(campo.type === 'checkbox' || campo.tagName === 'SELECT' ? 'change' : 'input', marcarCambios);
++    });
++
++    el.descripcion.addEventListener('input', actualizarContador);
++
++    [el.tarifaVisita, el.tarifaUrgencia].forEach(function (campo) {
++      campo.addEventListener('blur', function () {
++        var n = leerCLP(campo);
++        campo.value = formatoCLP(n);
++      });
++    });
++
++    el.tagAgregar.addEventListener('click', agregarEtiqueta);
++    el.tagInput.addEventListener('keydown', function (e) {
++      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
++      e.preventDefault();
++      agregarEtiqueta();
++    });
++
++    if (el.radios) {
++      var botones = Array.prototype.slice.call(el.radios.querySelectorAll('[data-radio-km]'));
++      botones.forEach(function (btn, i) {
++        btn.addEventListener('click', function () {
++          aplicarRadio(Number(btn.getAttribute('data-radio-km')));
++          marcarCambios();
++        });
++        btn.addEventListener('keydown', function (e) {
++          var paso = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
++          if (!paso) return;
++          e.preventDefault();
++          var siguiente = botones[(i + paso + botones.length) % botones.length];
++          siguiente.focus();
++          siguiente.click();
++        });
++      });
++    }
++
++    if (el.modalVista) {
++      el.modalVista.querySelectorAll('[data-vista-cerrar]').forEach(function (b) { b.addEventListener('click', cerrarVistaPrevia); });
++      el.modalVista.addEventListener('click', function (e) { if (e.target === el.modalVista) cerrarVistaPrevia(); });
++      document.addEventListener('keydown', function (e) {
++        if (e.key === 'Escape' && el.modalVista.style.display === 'flex') cerrarVistaPrevia();
++      });
++    }
++
++    window.addEventListener('beforeunload', function (e) {
++      if (!hayCambios()) return;
++      e.preventDefault();
++      e.returnValue = '';
++    });
++  }
++
++  conectarEventos();
++  cargar();
++})();
+diff --git a/public/int-13.js b/public/int-13.js
+new file mode 100644
+index 0000000..c7417f7
+--- /dev/null
++++ b/public/int-13.js
+@@ -0,0 +1,458 @@
++/*
++ * INT-13: perfil público de un profesional real (id numérico de MariaDB).
++ * Los perfiles de demostración (seed-*) los sigue pintando el script en línea de INT-13.
++ * Nunca se inventan datos: un campo vacío conserva su lugar con un mensaje orientativo.
++ */
++(function () {
++  'use strict';
++
++  // Producción o staging según el dominio; lo decide vecired.js (se carga antes).
++  var API_BASE = window.VeciRed && window.VeciRed.API_BASE;
++  if (!API_BASE) return;
++  var params = new URLSearchParams(window.location.search);
++  var profileId = params.get('profile') || '';
++  if (!/^\d+$/.test(profileId)) return;
++
++  var HINTS = {
++    foto: 'Aquí se mostrará la foto de perfil del profesional.',
++    alias: 'Aquí se mostrará el nombre público o alias del profesional.',
++    especialidad: 'Aquí se mostrará su especialidad principal.',
++    descripcion: 'Este espacio permite conocer mejor al profesional.',
++    especialidades: 'Aquí se mostrará la especialidad del profesional.',
++    etiquetas: 'Aquí se mostrarán las etiquetas de sus servicios.',
++    certificaciones: 'Aquí se mostrarán las certificaciones del profesional.',
++    tarifas: 'Aquí se mostrarán los valores de sus servicios.',
++    tarifaVisita: 'Aquí se mostrará el valor de la visita.',
++    tarifaUrgencia: 'Aquí se mostrará el valor de atención de urgencia.',
++    radio: 'Aquí se mostrará el radio de cobertura.',
++    comunas: 'Aquí se mostrarán las comunas donde trabaja.',
++    galeria: 'Aquí se mostrarán fotos de trabajos realizados por el profesional.',
++    resenas: 'Aquí se mostrarán las opiniones de los vecinos que contraten sus servicios.',
++    historial: 'Aquí se mostrará su historial de trabajos.',
++    respuesta: 'Aquí se mostrará su tiempo de respuesta.',
++    recomendaciones: 'Aquí se mostrarán las recomendaciones de vecinos.'
++  };
++
++  function $(selector, root) { return (root || document).querySelector(selector); }
++  function $all(selector, root) { return Array.prototype.slice.call((root || document).querySelectorAll(selector)); }
++  function byText(selector, matcher, root) {
++    return $all(selector, root).find(function (el) {
++      var t = el.textContent.trim();
++      return typeof matcher === 'string' ? t.indexOf(matcher) !== -1 : matcher.test(t);
++    });
++  }
++  function sectionByHeading(text) {
++    var h = byText('h2', text);
++    return h ? h.closest('section') : null;
++  }
++  function el(tag, className, text) {
++    var node = document.createElement(tag);
++    if (className) node.className = className;
++    if (text != null) node.textContent = text;
++    return node;
++  }
++  function hint(text, tag) {
++    var node = el(tag || 'p', 'flex items-start gap-1.5 font-body-sm text-body-sm text-on-surface-variant italic');
++    node.setAttribute('data-vr-hint', '');
++    var icon = el('span', 'material-symbols-outlined text-[16px] text-outline not-italic shrink-0 mt-0.5', 'info');
++    icon.setAttribute('aria-hidden', 'true');
++    node.appendChild(icon);
++    node.appendChild(el('span', '', text));
++    return node;
++  }
++  function setContent(target, child) {
++    if (!target) return;
++    target.textContent = '';
++    target.appendChild(child);
++  }
++  function clp(value) {
++    var n = Number(value);
++    if (value == null || value === '' || !isFinite(n) || n <= 0) return '';
++    return '$' + Math.round(n).toLocaleString('es-CL') + ' CLP';
++  }
++  function initials(name) {
++    return String(name || '').split(/\s+/).filter(Boolean).slice(0, 2)
++      .map(function (p) { return p.charAt(0); }).join('').toUpperCase() || 'VR';
++  }
++  function avatarSvg(name) {
++    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320">' +
++      '<rect width="320" height="320" rx="28" fill="#0f2942"/>' +
++      '<text x="160" y="190" text-anchor="middle" font-family="Arial,sans-serif" font-size="110" font-weight="700" fill="#6bd8cb">' +
++      initials(name).replace(/[<>&"]/g, '') + '</text></svg>';
++    return 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg);
++  }
++
++  var leftAside = $all('aside')[0];
++  var rightAside = $all('aside')[1];
++
++  function render(p, error) {
++    var d = p || {};
++    var name = d.nombre_corto || '';
++    var firstName = name.split(/\s+/)[0] || 'el profesional';
++
++    document.title = (name || 'Perfil profesional') + ' | Perfil público VeciRed';
++
++    var crumbLink = byText('nav a', /^Técnicos( en |$)/);
++    var crumbNav = crumbLink && crumbLink.closest('nav');
++    if (crumbLink) crumbLink.textContent = d.barrio ? 'Técnicos en ' + d.barrio : 'Técnicos';
++    var crumb = crumbNav && $all('span.font-semibold.text-primary', crumbNav).pop();
++    if (crumb) crumb.textContent = name ? name + (d.especialidad ? ' - ' + d.especialidad : '') : 'Perfil profesional';
++    var audited = byText('div.hidden.sm\\:flex', 'Perfil auditado');
++    if (audited) audited.classList.toggle('sm:flex', !!d.verificado);
++
++    if (leftAside) {
++      var img = $('img', leftAside);
++      if (img) {
++        var wrap = img.parentElement;
++        var status = $('.absolute.-bottom-2', wrap);
++        if (status) status.remove();
++        var showInitials = function () {
++          img.onerror = null;
++          img.src = avatarSvg(name);
++          img.alt = name ? 'Iniciales de ' + name + '; aún no hay foto de perfil' : 'Foto de perfil no disponible';
++          if (!$('[data-vr-photo-hint]', wrap.parentElement)) {
++            var photoHint = hint(HINTS.foto);
++            photoHint.setAttribute('data-vr-photo-hint', '');
++            photoHint.classList.add('justify-center', 'text-center', 'mb-space-sm');
++            wrap.insertAdjacentElement('afterend', photoHint);
++          }
++        };
++        var photoPath = typeof d.foto_url === 'string' && /^\/profesionales\/\d+\/foto(\?v=[0-9a-f]+)?$/.test(d.foto_url) ? d.foto_url : '';
++        if (photoPath) {
++          var existingHint = $('[data-vr-photo-hint]', wrap.parentElement);
++          if (existingHint) existingHint.remove();
++          img.onerror = showInitials;
++          img.alt = 'Foto de perfil de ' + (name || 'el profesional');
++          img.src = API_BASE + photoPath;
++        } else {
++          showInitials();
++        }
++      }
++
++      var badge = byText('div', /^Disponible ahora en tu zona$/, leftAside);
++      if (badge) badge.lastChild.textContent = ' Profesional registrado en VeciRed';
++
++      var heading = $('h1', leftAside);
++      if (heading) heading.textContent = name || 'Perfil profesional';
++      var nameParas = heading ? $all('p', heading.parentElement) : [];
++      if (nameParas[0]) {
++        nameParas[0].textContent = '';
++        if (d.nombre_publico) {
++          nameParas[0].appendChild(document.createTextNode('Conocido/a en el barrio como '));
++          nameParas[0].appendChild(el('span', 'text-primary font-semibold italic', '"' + d.nombre_publico + '"'));
++        } else {
++          setContent(nameParas[0], hint(HINTS.alias, 'span'));
++          nameParas[0].firstChild.classList.add('justify-center');
++        }
++      }
++      if (nameParas[1]) {
++        nameParas[1].textContent = '';
++        if (d.especialidad) {
++          nameParas[1].appendChild(el('span', 'material-symbols-outlined text-[18px]', 'engineering'));
++          nameParas[1].appendChild(document.createTextNode(' ' + d.especialidad));
++        } else {
++          var sp = hint(HINTS.especialidad, 'span');
++          sp.classList.add('justify-center', 'font-normal');
++          nameParas[1].appendChild(sp);
++        }
++      }
++
++      var stampTitle = byText('span', /^(Sello de Vecino Verificado|Sello Profesional Verificado|Verificación en proceso)$/, leftAside);
++      if (stampTitle) {
++        stampTitle.textContent = d.verificado ? 'Sello Profesional Verificado' : 'Verificación en proceso';
++        var stampBox = stampTitle.closest('.flex.items-start');
++        var stampIcon = stampBox && $('.material-symbols-outlined', stampBox);
++        if (stampIcon) stampIcon.textContent = d.verificado ? 'verified' : 'hourglass_top';
++        var stampText = stampTitle.closest('.flex-1') && $('p', stampTitle.closest('.flex-1'));
++        if (stampText) stampText.textContent = d.verificado
++          ? 'Identidad y antecedentes revisados por VeciRed.'
++          : 'VeciRed aún está revisando la identidad y los antecedentes de este profesional.';
++      }
++
++      var rating = $all('.text-headline-lg', leftAside).find(function (n) { return n.tagName !== 'H1'; });
++      if (rating) {
++        rating.textContent = '0';
++        var starRow = rating.parentElement && $('.text-amber-500', rating.parentElement);
++        if (starRow) $all('.material-symbols-outlined', starRow).forEach(function (s) {
++          s.style.fontVariationSettings = "'FILL' 0";
++        });
++      }
++      var reviewCount = byText('span', /reseñas locales/, leftAside);
++      if (reviewCount) reviewCount.textContent = 'Aún no tiene calificaciones · 0 reseñas locales';
++      var satisfaction = byText('span', /Satisfacción|Sin evaluaciones/, leftAside);
++      if (satisfaction) satisfaction.textContent = 'Sin evaluaciones';
++
++      var metrics = $all('.grid.grid-cols-2 > div', leftAside);
++      [[metrics[0], HINTS.historial], [metrics[1], HINTS.respuesta]].forEach(function (pair) {
++        if (!pair[0]) return;
++        var spans = $all('span', pair[0]);
++        if (spans[1]) { spans[1].textContent = '—'; spans[1].classList.remove('text-secondary'); spans[1].classList.add('text-primary'); }
++        if (spans[2]) spans[2].textContent = pair[1];
++      });
++
++      var guarantees = byText('h3', 'Garantías Activas VeciRed', leftAside);
++      var gCard = guarantees && guarantees.parentElement;
++      if (gCard) {
++        var emergency = byText('li', 'Emergencias 24/7', gCard);
++        if (emergency) emergency.remove();
++        var credRow = $('.mt-space-md.pt-space-sm.border-t', gCard);
++        if (credRow) {
++          credRow.className = 'mt-space-md pt-space-sm border-t border-outline-variant/30 flex flex-col gap-space-xs';
++          credRow.setAttribute('data-vr-certs', '');
++          credRow.textContent = '';
++          credRow.appendChild(el('span', 'font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider', 'Certificaciones'));
++          var certs = Array.isArray(d.certificaciones) ? d.certificaciones : [];
++          if (certs.length) {
++            var ul = el('ul', 'flex flex-col gap-space-xs');
++            certs.forEach(function (c) {
++              var li = el('li', 'flex items-start gap-space-xs text-body-sm');
++              li.appendChild(el('span', 'material-symbols-outlined text-secondary text-[18px] shrink-0 mt-0.5', 'workspace_premium'));
++              var txt = el('span', 'text-on-surface');
++              txt.appendChild(el('strong', 'text-primary', c.nombre));
++              if (c.institucion) txt.appendChild(document.createTextNode(' · ' + c.institucion));
++              li.appendChild(txt);
++              ul.appendChild(li);
++            });
++            credRow.appendChild(ul);
++          } else {
++            credRow.appendChild(hint(HINTS.certificaciones));
++          }
++        }
++      }
++    }
++
++    var bio = sectionByHeading('Sobre mí');
++    if (bio) {
++      var years = byText('span', /Años en el sector|años de experiencia|Perfil profesional verificado/i, bio);
++      var anos = Number(d.anos_experiencia);
++      if (years) years.textContent = anos > 0 ? anos + '+ años de experiencia' : '';
++      var bioParas = $all(':scope > p', bio);
++      if (bioParas[0]) {
++        if (d.descripcion) {
++          bioParas[0].className = 'text-body-md text-on-surface leading-relaxed whitespace-pre-line';
++          bioParas[0].textContent = d.descripcion;
++        } else {
++          bioParas[0].className = '';
++          setContent(bioParas[0], hint(HINTS.descripcion, 'span'));
++        }
++      }
++      bioParas.slice(1).forEach(function (n) { n.remove(); });
++    }
++
++    var spec = sectionByHeading('Especialidades y Servicios');
++    if (spec) {
++      var grid = $('.grid', spec);
++      if (grid) {
++        grid.textContent = '';
++        if (d.especialidad) {
++          var card = el('div', 'p-space-sm rounded-lg bg-surface-container-low border border-outline-variant/30 flex items-start gap-space-xs');
++          card.appendChild(el('span', 'material-symbols-outlined text-secondary text-[20px] mt-0.5', 'handyman'));
++          card.appendChild(el('h4', 'font-label-lg text-label-lg font-bold text-primary', d.especialidad));
++          grid.appendChild(card);
++        } else {
++          grid.appendChild(hint(HINTS.especialidades));
++        }
++      }
++      var pills = $('.mt-space-md.flex.flex-wrap', spec);
++      if (pills) {
++        pills.textContent = '';
++        var tags = Array.isArray(d.etiquetas) ? d.etiquetas : [];
++        if (tags.length) tags.forEach(function (t) {
++          pills.appendChild(el('span', 'px-2.5 py-1 rounded-full text-label-sm font-semibold bg-surface-container-high text-on-surface', t));
++        });
++        else pills.appendChild(hint(HINTS.etiquetas));
++      }
++    }
++
++    var gallery = sectionByHeading('Galería de Trabajos');
++    if (gallery) {
++      var gGrid = $('.grid', gallery);
++      var gCount = $('.flex.items-center.justify-between > span', gallery);
++      var works = (Array.isArray(d.trabajos) ? d.trabajos : []).filter(function (w) {
++        return w && typeof w.url === 'string' && /^\/profesionales\/\d+\/trabajos\/\d+$/.test(w.url);
++      });
++      var updateCount = function (n) { if (gCount) gCount.textContent = n ? n + (n === 1 ? ' fotografía' : ' fotografías') : ''; };
++      if (gGrid) {
++        gGrid.textContent = '';
++        if (works.length) {
++          works.forEach(function (w, i) {
++            var item = el('article', 'rounded-lg overflow-hidden border border-outline-variant/30 bg-surface flex flex-col');
++            item.setAttribute('data-vr-work', '');
++            var frame = el('div', 'relative h-40 overflow-hidden bg-surface-container');
++            var photo = el('img', 'w-full h-full object-cover');
++            photo.loading = 'lazy';
++            photo.alt = 'Fotografía ' + (i + 1) + ' de un trabajo realizado por ' + (name || 'el profesional');
++            photo.onerror = function () {
++              item.remove();
++              var left = $all('[data-vr-work]', gGrid).length;
++              updateCount(left);
++              if (!left) setContent(gGrid, hint(HINTS.galeria));
++            };
++            photo.src = API_BASE + w.url;
++            frame.appendChild(photo);
++            frame.appendChild(el('span', 'absolute top-2 left-2 bg-primary/80 text-white font-label-sm text-[10px] px-2 py-0.5 rounded', 'Trabajo realizado'));
++            item.appendChild(frame);
++            gGrid.appendChild(item);
++          });
++        } else {
++          gGrid.appendChild(hint(HINTS.galeria));
++        }
++      }
++      updateCount(works.length);
++    }
++
++    var reviews = sectionByHeading('Opiniones de Vecinos');
++    if (reviews) {
++      var list = $('.space-y-space-lg.mt-space-md', reviews);
++      // MariaDB aún no tiene reseñas: se quitan las de ejemplo y las guardadas solo en este navegador.
++      if (list) {
++        setContent(list, hint(HINTS.resenas));
++        var sentNotice = list.previousElementSibling;
++        if (sentNotice && /Tu evaluación ya aparece/.test(sentNotice.textContent)) sentNotice.remove();
++      }
++      var allTab = $('button', reviews);
++      if (allTab && /\(\d+\)/.test(allTab.textContent)) allTab.textContent = 'Todas (0)';
++      var more = byText('button', /opiniones restantes/, reviews);
++      if (more && more.parentElement) more.parentElement.remove();
++    }
++
++    if (rightAside) {
++      var radar = $('.bg-secondary-container\\/20', rightAside);
++      if (radar) {
++        radar.textContent = '';
++        var title = el('div', 'flex items-center gap-space-xs text-secondary font-label-md font-bold');
++        title.appendChild(el('span', 'material-symbols-outlined text-[20px]', 'near_me'));
++        var radio = Number(d.radio_cobertura_km);
++        title.appendChild(el('span', '', radio > 0 ? 'Cobertura de ' + radio + ' km' : 'Cobertura'));
++        radar.appendChild(title);
++        if (!(radio > 0)) radar.appendChild(hint(HINTS.radio));
++        var comunas = Array.isArray(d.comunas) ? d.comunas : [];
++        if (comunas.length) {
++          var cl = el('p', 'font-body-sm text-body-sm text-on-surface mt-1');
++          cl.appendChild(el('strong', '', 'Comunas: '));
++          cl.appendChild(document.createTextNode(comunas.join(', ')));
++          radar.appendChild(cl);
++        } else {
++          var ch = hint(HINTS.comunas);
++          ch.classList.add('mt-1');
++          radar.appendChild(ch);
++        }
++        if (d.barrio) {
++          var base = el('div', 'mt-1 flex items-center gap-1 text-[12px] text-on-surface-variant font-medium');
++          base.appendChild(el('span', 'material-symbols-outlined text-[15px] text-secondary', 'location_on'));
++          base.appendChild(el('span', 'truncate', 'Barrio base: ' + d.barrio));
++          radar.appendChild(base);
++        }
++      }
++      var mapBadge = byText('span', /^(En rango directo|Zona de trabajo)$/, rightAside);
++      if (mapBadge) mapBadge.textContent = 'Zona de trabajo';
++
++      var tariffLabel = byText('span', /^Tarifa Referencial$|^Tarifas$/, rightAside);
++      var tariff = tariffLabel && tariffLabel.parentElement;
++      if (tariff) {
++        tariffLabel.textContent = 'Tarifas';
++        $all(':scope > :not(:first-child)', tariff).forEach(function (n) { n.remove(); });
++        var visita = clp(d.tarifa_visita);
++        var urgencia = clp(d.tarifa_urgencia);
++        if (!visita && !urgencia) {
++          var th = hint(HINTS.tarifas);
++          th.classList.add('mt-1');
++          tariff.appendChild(th);
++        } else {
++          [[visita, '/ visita', HINTS.tarifaVisita, 'font-headline-lg text-headline-lg'],
++           [urgencia, '/ urgencia', HINTS.tarifaUrgencia, 'font-label-lg text-label-lg']].forEach(function (row) {
++            if (row[0]) {
++              var r = el('div', 'flex items-baseline gap-1 mt-0.5');
++              r.appendChild(el('span', row[3] + ' font-bold text-primary', row[0]));
++              r.appendChild(el('span', 'font-body-sm text-body-sm text-on-surface-variant', row[1]));
++              tariff.appendChild(r);
++            } else {
++              var h = hint(row[2]);
++              h.classList.add('mt-1');
++              tariff.appendChild(h);
++            }
++          });
++        }
++      }
++
++      var chat = byText('button span', /^Chatear con /, rightAside);
++      if (chat) chat.textContent = 'Chatear con ' + firstName;
++      var escrow = byText('p', /solo cobra cuando/, rightAside);
++      if (escrow) escrow.textContent = 'Tu dinero permanece en custodia protegida. ' + (name ? firstName : 'El profesional') + ' solo cobra cuando apruebas el trabajo como 100% terminado.';
++
++      var quote = byText('[data-go]', /Solicitar Presupuesto/i, rightAside);
++      if (quote) {
++        quote.setAttribute('data-go', 'INT-14.html?profile=' + encodeURIComponent(profileId) + '&destino=specific');
++        quote.setAttribute('data-profile-id', profileId);
++        quote.setAttribute('aria-label', 'Solicitar presupuesto' + (name ? ' dirigido a ' + name : ''));
++      }
++
++      var oldEmail = $('[data-vr-contact-email]', rightAside);
++      if (oldEmail) oldEmail.remove();
++      var email = typeof d.correo === 'string' ? d.correo.trim() : '';
++      if (quote && /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(email)) {
++        var emailRow = el('p', 'mt-space-sm flex items-center justify-center gap-1.5 font-body-sm text-body-sm text-on-surface-variant');
++        emailRow.setAttribute('data-vr-contact-email', '');
++        emailRow.appendChild(el('span', 'material-symbols-outlined text-[16px] text-secondary', 'mail'));
++        emailRow.firstChild.setAttribute('aria-hidden', 'true');
++        var mail = el('a', 'text-primary font-semibold underline underline-offset-2 break-all', email);
++        mail.href = 'mailto:' + encodeURIComponent(email).replace(/%40/g, '@');
++        mail.setAttribute('aria-label', 'Enviar correo a ' + (name || 'el profesional'));
++        emailRow.appendChild(mail);
++        quote.insertAdjacentElement('afterend', emailRow);
++      }
++    }
++
++    var endorse = byText('div > span', /Recomendado por|recomendaciones de vecinos/);
++    if (endorse) endorse.textContent = HINTS.recomendaciones;
++
++    $all('[data-vr-public-profile-link]').forEach(function (link) {
++      link.href = 'INT-13.html?profile=' + encodeURIComponent(profileId);
++    });
++
++    var notice = $('[data-vr-profile-error]');
++    if (error && !notice) {
++      notice = el('div', 'max-w-container-max mx-auto px-space-lg pt-space-lg');
++      notice.setAttribute('data-vr-profile-error', '');
++      notice.setAttribute('role', 'alert');
++      notice.appendChild(el('p', 'p-space-md rounded-lg bg-error-container text-on-error-container font-label-md', error));
++      var body = $('main .max-w-container-max.py-space-xl');
++      if (body) body.parentElement.insertBefore(notice, body);
++    } else if (!error && notice) {
++      notice.remove();
++    }
++  }
++
++  var current = { data: null, error: null };
++  var paint = render;
++  render = function (p, error) {
++    current = { data: p, error: error };
++    paint(p, error);
++  };
++  // El script en línea de reseñas locales de INT-13 corre en DOMContentLoaded;
++  // se vuelve a pintar después para que nunca queden datos que no vienen de MariaDB.
++  document.addEventListener('DOMContentLoaded', function () {
++    paint(current.data, current.error);
++  });
++
++  var grid = $('main .grid.lg\\:grid-cols-12');
++  render(null);
++  if (grid) grid.setAttribute('aria-busy', 'true');
++
++  fetch(API_BASE + '/profesionales/' + encodeURIComponent(profileId) + '/perfil-publico', {
++    headers: { Accept: 'application/json' }
++  }).then(function (res) {
++    if (res.status === 404) throw new Error('not-found');
++    if (!res.ok) throw new Error('server');
++    return res.json();
++  }).then(function (data) {
++    if (String(data && data.id) !== profileId) throw new Error('server');
++    render(data);
++  }).catch(function (err) {
++    render(null, err && err.message === 'not-found'
++      ? 'Este perfil profesional no existe o no está disponible.'
++      : 'No se pudo cargar el perfil en este momento. Intenta nuevamente más tarde.');
++  }).then(function () {
++    if (grid) grid.removeAttribute('aria-busy');
++  });
++})();
+diff --git a/public/vecired.js b/public/vecired.js
+index 89255a6..471866c 100644
+--- a/public/vecired.js
++++ b/public/vecired.js
+@@ -58,6 +58,34 @@
+     }
+   };
+ 
++  /*
++   * Backend según el dominio: solo el dominio de producción de Vercel usa Railway
++   * producción. Previews de Vercel, localhost y cualquier otro origen usan staging,
++   * para que una prueba nunca escriba en la base de datos de producción.
++   */
++  var API_PRODUCCION = 'https://vecired20-production.up.railway.app';
++  var API_STAGING = 'https://vecired20-staging-int08.up.railway.app';
++  var DOMINIOS_PRODUCCION = ['veci-red2-0.vercel.app'];
++  var API_BASE = DOMINIOS_PRODUCCION.indexOf(location.hostname) !== -1 ? API_PRODUCCION : API_STAGING;
++
++  function clearSessionToken() {
++    try { sessionStorage.removeItem('vecired:token'); } catch (e) { /* sin almacenamiento */ }
++  }
++
++  // Revoca el token en Railway (keepalive sobrevive a la navegación) y lo borra de esta pestaña.
++  function revokeSessionToken() {
++    var token = store.get('token');
++    clearSessionToken();
++    if (typeof token !== 'string' || !token) return;
++    try {
++      fetch(API_BASE + '/logout', {
++        method: 'POST',
++        headers: { 'Authorization': 'Bearer ' + token },
++        keepalive: true
++      }).catch(function () { /* el token expira solo a los 7 días */ });
++    } catch (e) { /* fetch no disponible */ }
++  }
++
+   function homeFor(page) {
+     if (TECH_PAGES.indexOf(page) !== -1) return 'INT-07.html';
+     if (CLIENT_PAGES.indexOf(page) !== -1) return 'INT-10.html';
+@@ -142,6 +170,7 @@
+     },
+     current: function () { return store.get('user'); },
+     logout: function () {
++      revokeSessionToken();
+       try { sessionStorage.removeItem('vecired:user'); sessionStorage.removeItem('vecired:role'); } catch (e) { /* sin almacenamiento */ }
+       try { localStorage.setItem('vecired:session-sync', JSON.stringify({ action: 'logout', timestamp: Date.now() })); } catch (e) { /* sincronización entre pestañas no disponible */ }
+     },
+@@ -192,7 +221,7 @@
+ 
+       // REGISTRO DE VECINOS: utiliza FastAPI y MariaDB.
+       if (!isPro) {
+-        return fetch('https://vecired20-production.up.railway.app/registro/vecino', {
++        return fetch(API_BASE + '/registro/vecino', {
+           
+           method: 'POST',
+           headers: {
+@@ -243,7 +272,7 @@
+       }
+ 
+       // REGISTRO DE PROFESIONALES: utiliza FastAPI y MariaDB.
+-      return fetch('https://vecired20-production.up.railway.app/registro/profesional', {
++      return fetch(API_BASE + '/registro/profesional', {
+         method: 'POST',
+         headers: {
+           'Content-Type': 'application/json'
+@@ -284,6 +313,12 @@
+               return null;
+             }
+ 
++            // El registro devuelve un token: autoriza a subir archivos solo a este perfil
++            // y deja la sesión iniciada (vive en sessionStorage de esta pestaña).
++            var tokenRegistro = (typeof data.token === 'string' && data.token) ? data.token : null;
++            if (tokenRegistro) store.set('token', tokenRegistro);
++            else clearSessionToken();
++
+             // Preparar los archivos del formulario
+             var archivos = new FormData();
+             var comprobante = form.elements.namedItem('comprobante');
+@@ -302,12 +337,14 @@
+             // Enviar archivos solamente si hay alguno seleccionado
+             var envioArchivos = archivos.has('comprobante') ||
+               archivos.has('fotos_trabajos')
+-              ? fetch('https://vecired20-production.up.railway.app/profesionales/' +
+-                data.id_usuario + '/archivos', {
++              ? fetch(API_BASE + '/profesionales/' +
++                encodeURIComponent(data.id_usuario) + '/archivos', {
+                 method: 'POST',
++                // Sin Content-Type: el navegador lo fija con el límite del FormData.
++                headers: tokenRegistro ? { 'Authorization': 'Bearer ' + tokenRegistro } : {},
+                 body: archivos
+               }).then(function (respuestaArchivos) {
+-                return respuestaArchivos.json().then(function (resultado) {
++                return respuestaArchivos.json().catch(function () { return {}; }).then(function (resultado) {
+                   if (!respuestaArchivos.ok) {
+                     throw new Error(
+                       resultado.detail || 'No se pudieron guardar los archivos.'
+@@ -318,7 +355,13 @@
+               })
+               : Promise.resolve();
+ 
+-            return envioArchivos.then(function () {
++            // La cuenta ya existe en MariaDB: si los archivos fallan, se conserva la sesión
++            // y se avisa, en vez de dejar al usuario registrado pero sin sesión.
++            return envioArchivos.catch(function (errorArchivos) {
++              console.error('Error al subir archivos del registro:', errorArchivos);
++              toast('Cuenta creada, pero los archivos no se subieron: ' +
++                (errorArchivos && errorArchivos.message ? errorArchivos.message : 'error desconocido.'));
++            }).then(function () {
+               var publicUser = {
+                 id: String(data.id_usuario),
+                 nombre: data.nombre || field('nombre'),
+@@ -371,6 +414,7 @@
+             delete publicUser.salt;
+             delete publicUser.passwordHash;
+ 
++            clearSessionToken();
+             store.set('user', publicUser);
+             store.set('role', user.rol === 'tech' ? 'tech' : user.rol === 'admin' ? 'admin' : 'client');
+             return publicUser;
+@@ -378,7 +422,7 @@
+         }
+ 
+         // Si no existe localmente, consulta la base de datos mediante FastAPI.
+-        return fetch('https://vecired20-production.up.railway.app/login', {
++        return fetch(API_BASE + '/login', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+@@ -398,9 +442,13 @@
+           var publicUser = Object.assign({}, data, {
+             proveedor: 'correo'
+           });
++          // El token solo vive en sessionStorage de esta pestaña; nunca se copia a localStorage.
++          delete publicUser.token;
+ 
+           store.set('user', publicUser);
+           store.set('role', publicUser.rol);
++          if (typeof data.token === 'string' && data.token) store.set('token', data.token);
++          else clearSessionToken();
+ 
+           return publicUser;
+         });
+@@ -777,13 +825,23 @@
+     return null;
+   }
+ 
+-  function fieldKey(el, position) {
++  function baseFieldKey(el, position) {
+     var shared = sharedKey(el);
+     if (shared) return shared;
+     if (el.type === 'radio') return 'field:' + PAGE + ':radio:' + (el.name || position);
+     return 'field:' + PAGE + ':' + (el.id || el.name || (el.tagName.toLowerCase() + '-' + position));
+   }
+ 
++  /* Dentro de [data-vr-store-scope="user"] los valores se guardan por cuenta para no mezclarlos entre sesiones. */
++  function fieldKey(el, position) {
++    var key = baseFieldKey(el, position);
++    if (el.closest('[data-vr-store-scope="user"]')) {
++      var u = users.current();
++      key += ':u:' + (u && u.id != null ? u.id : 'anon');
++    }
++    return key;
++  }
++
+   function persistFields() {
+     var fields = Array.prototype.filter.call(document.querySelectorAll('input, textarea, select'), function (el) {
+       return SKIPPED_TYPES.indexOf((el.type || '').toLowerCase()) === -1 && !el.hasAttribute('data-vr-nostore');
+@@ -1558,7 +1616,8 @@
+     toast: toast,
+     store: store,
+     getLocation: function () { return currentLocation; },
+-    SANTIAGO_CENTRO: SANTIAGO_CENTRO
++    SANTIAGO_CENTRO: SANTIAGO_CENTRO,
++    API_BASE: API_BASE
+   };
+ 
+   function wireScrollbar() {
+@@ -1713,10 +1772,13 @@
+     var sync;
+     try { sync = JSON.parse(event.newValue); } catch (e) { return; }
+     try {
++      // El token de esta pestaña pertenece a la sesión anterior: se revoca en Railway en ambos casos.
+       if (sync.action === 'logout') {
++        revokeSessionToken();
+         sessionStorage.removeItem('vecired:user');
+         sessionStorage.removeItem('vecired:role');
+       } else if (sync.action === 'login' && sync.user) {
++        revokeSessionToken();
+         sessionStorage.setItem('vecired:user', JSON.stringify(sync.user));
+         sessionStorage.setItem('vecired:role', JSON.stringify(sync.role || 'client'));
+       }
+@@ -1726,6 +1788,11 @@
+       location.replace('INT-01.html');
+       return;
+     }
++    // Las páginas con datos por cuenta se recargan para no mostrar valores de la sesión anterior.
++    if (document.querySelector('[data-vr-store-scope="user"]')) {
++      location.reload();
++      return;
++    }
+     renderAccountBanners();
+     wireBrandLogo();
+     bindCurrentUser();
+@@ -1734,7 +1801,37 @@
+   /* Rellena los elementos [data-vr-user="campo"] con los datos de la cuenta en sesión. */
+   function bindCurrentUser() {
+     var u = users.current();
+-    if (!u) return;
++    var valores = u ? sessionValues(u) : {};
++    var esTech = !!(u && u.rol === 'tech');
++    document.querySelectorAll('[data-vr-user]').forEach(function (el) {
++      // [data-vr-session="tech"]: sin sesión profesional válida se vacían los datos en lugar de mostrar los del HTML.
++      var requiereTech = !!el.closest('[data-vr-session="tech"]');
++      if (!requiereTech && !u) return;
++      var valor = (!requiereTech || esTech) ? (valores[el.getAttribute('data-vr-user')] || '') : '';
++      if (!requiereTech && !valor) return;
++      if (el.tagName === 'SELECT') { selectSessionOption(el, valor); return; }
++      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') { el.value = valor; return; }
++      var texto = valor
++        ? (el.getAttribute('data-vr-user-prefix') || '') + valor
++        : (el.getAttribute('data-vr-user-fallback') || '');
++      var attr = el.getAttribute('data-vr-user-attr');
++      if (attr) el.setAttribute(attr, texto);
++      else el.textContent = texto;
++    });
++  }
++
++  function selectSessionOption(select, valor) {
++    if (!valor) { select.value = ''; return; }
++    var target = valor.trim().toLowerCase();
++    var match = Array.prototype.find.call(select.options, function (o) {
++      var texto = String(o.value || o.text).trim().toLowerCase();
++      return texto === target || (texto.indexOf(target) === 0 && /[\s,\/&]/.test(texto.charAt(target.length)));
++    });
++    if (!match) { match = new Option(valor, valor); select.add(match); }
++    select.value = match.value;
++  }
++
++  function sessionValues(u) {
+     var seed = SEED_USERS.find(function (s) { return s.id === u.id; }) || {};
+     var genero = u.genero || seed.genero;
+     var partes = String(u.nombre || '').trim().split(/\s+/).filter(Boolean);
+@@ -1743,7 +1840,7 @@
+     var tipo = u.perfil === 'vecino'
+       ? (genero === 'f' ? 'Vecina Residente' : genero === 'm' ? 'Vecino Residente' : 'Vecino/a Residente')
+       : (u.tipoCuenta || TIPO_CUENTA[u.perfil] || '');
+-    var valores = {
++    return {
+       nombre: u.nombre || '',
+       nombrePila: pila,
+       nombreCorto: pila + (apellido ? ' ' + apellido.charAt(0) + '.' : ''),
+@@ -1751,12 +1848,10 @@
+       tipo: tipo,
+       direccion: u.direccion || '',
+       barrio: u.barrio || '',
+-      direccionCompleta: [u.direccion, u.barrio].filter(Boolean).join(', ')
++      direccionCompleta: [u.direccion, u.barrio].filter(Boolean).join(', '),
++      especialidad: (u.verificacion && u.verificacion.especialidad) || (u.oficios && u.oficios[0]) || '',
++      aliasPublico: u.aliasPublico || ''
+     };
+-    document.querySelectorAll('[data-vr-user]').forEach(function (el) {
+-      var valor = valores[el.getAttribute('data-vr-user')];
+-      if (valor) el.textContent = valor;
+-    });
+   }
+ 
+   function boot() {

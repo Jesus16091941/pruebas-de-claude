@@ -1,0 +1,150 @@
+df394c01b2834625618ab037c1fc9671ce9646fa
+Integrar correcciones de interfaz (v0/ui-correcciones-entrega) con seguridad y perfiles reales
+
+diff --git a/public/INT-08.html b/public/INT-08.html
+remerge CONFLICT (content): Merge conflict in public/INT-08.html
+index 85ccabf..df13567 100644
+--- a/public/INT-08.html
++++ b/public/INT-08.html
+@@ -247,16 +247,10 @@
+ </div>
+ <!-- Add Tag Input -->
+ <div class="flex items-center gap-space-sm pt-space-xs">
+-<<<<<<< 390e2c8 (Etapa 1: proteger la subida de archivos de profesionales)
+ <label for="tag-input" class="sr-only">Nueva especialidad</label>
+-<input id="tag-input" class="flex-1 h-11 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" placeholder="Escribe una especialidad (máx. 40 caracteres)..." type="text" maxlength="40" autocomplete="off" data-vr-nostore=""/>
+-<button id="tag-agregar" class="h-11 px-space-md bg-surface-container-high text-primary hover:bg-surface-variant font-label-md text-label-md rounded-lg flex items-center gap-1 shadow-sm transition-colors" type="button">
++<input id="tag-input" class="flex-1 min-w-0 h-11 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" placeholder="Escribe una especialidad (máx. 40 caracteres)..." type="text" maxlength="40" autocomplete="off" data-vr-nostore=""/>
++<button id="tag-agregar" class="shrink-0 h-11 px-space-md bg-surface-container-high text-primary hover:bg-surface-variant font-label-md text-label-md rounded-lg flex items-center gap-1 shadow-sm transition-colors" type="button">
+ <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+-=======
+-<input id="tag-input" aria-label="Nueva especialidad" maxlength="60" class="flex-1 min-w-0 h-11 px-space-md bg-surface-container-lowest text-primary rounded-lg font-body-md text-body-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-container" placeholder="Escribe otra especialidad (ej. Instalación de tinas de hidromasaje)..." type="text"/>
+-<button id="tag-add" class="shrink-0 h-11 px-space-md bg-surface-container-high text-primary hover:bg-surface-variant font-label-md text-label-md rounded-lg flex items-center gap-1 shadow-sm transition-colors" type="button">
+-<span class="material-symbols-outlined text-[18px]">add</span>
+->>>>>>> 9572951 (INT-15: apila aviso en móvil y limita propuestas en solicitudes dirigidas)
+               Agregar
+             </button>
+ </div>
+@@ -486,7 +480,6 @@
+ </div>
+ </div>
+ </div>
+-<<<<<<< 390e2c8 (Etapa 1: proteger la subida de archivos de profesionales)
+ <!-- Vista previa del perfil público (datos actuales del formulario) -->
+ <div id="modalVistaPrevia" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="vista-previa-titulo">
+   <div class="modal-card flex flex-col gap-4">
+@@ -499,79 +492,6 @@
+     <button type="button" class="mt-2 bg-primary text-on-primary font-label-md py-2.5 px-4 rounded-lg hover:opacity-90 transition-opacity" data-vista-cerrar>Cerrar</button>
+   </div>
+ </div>
+-=======
+-<script>
+-  // Dynamic Character Counter for Professional Bio
+-  const bioInput = document.getElementById('bio-input');
+-  const charCounter = document.getElementById('char-counter');
+-  if (bioInput && charCounter) {
+-    bioInput.addEventListener('input', () => {
+-      const len = bioInput.value.length;
+-      charCounter.textContent = `${len} / 600 caracteres`;
+-      if (len > 550) {
+-        charCounter.classList.add('text-error');
+-        charCounter.classList.remove('text-on-surface-variant');
+-      } else {
+-        charCounter.classList.remove('text-error');
+-        charCounter.classList.add('text-on-surface-variant');
+-      }
+-    });
+-  }
+-
+-  (() => {
+-    const tagsContainer = document.getElementById('tags-container');
+-    const tagInput = document.getElementById('tag-input');
+-    const tagAdd = document.getElementById('tag-add');
+-    if (!tagsContainer || !tagInput || !tagAdd) return;
+-
+-    const chipClass = 'inline-flex items-center gap-space-xs bg-surface-container text-on-surface px-space-sm py-1.5 rounded-full font-label-md text-label-md transition-colors hover:bg-surface-container-high';
+-    const removeClass = 'text-outline hover:text-error flex items-center';
+-
+-    const tagLabels = () => [...tagsContainer.children].map((chip) => chip.firstElementChild.textContent.trim().toLowerCase());
+-
+-    tagsContainer.querySelectorAll(':scope > span > button').forEach((btn) => {
+-      btn.setAttribute('aria-label', `Eliminar ${btn.previousElementSibling.textContent.trim()}`);
+-    });
+-
+-    const addTag = () => {
+-      const value = tagInput.value.replace(/\s+/g, ' ').trim().slice(0, 60);
+-      if (!value) { tagInput.focus(); return; }
+-      if (tagLabels().includes(value.toLowerCase())) { tagInput.select(); return; }
+-
+-      const chip = document.createElement('span');
+-      chip.className = chipClass;
+-      const label = document.createElement('span');
+-      label.textContent = value;
+-      const remove = document.createElement('button');
+-      remove.type = 'button';
+-      remove.className = removeClass;
+-      remove.setAttribute('aria-label', `Eliminar ${value}`);
+-      const icon = document.createElement('span');
+-      icon.className = 'material-symbols-outlined text-[15px]';
+-      icon.textContent = 'close';
+-      remove.appendChild(icon);
+-      chip.append(label, remove);
+-      tagsContainer.appendChild(chip);
+-
+-      tagInput.value = '';
+-      tagInput.focus();
+-    };
+-
+-    tagAdd.addEventListener('click', addTag);
+-    tagInput.addEventListener('keydown', (e) => {
+-      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+-      e.preventDefault();
+-      addTag();
+-    });
+-
+-    tagsContainer.addEventListener('click', (e) => {
+-      const btn = e.target.closest('button');
+-      if (!btn || !tagsContainer.contains(btn)) return;
+-      btn.closest('#tags-container > span')?.remove();
+-    });
+-  })();
+-</script>
+->>>>>>> 9572951 (INT-15: apila aviso en móvil y limita propuestas en solicitudes dirigidas)
+ </div></main><footer class="w-full bg-surface-container-lowest border-t border-outline-variant/40 py-space-xl"><div class="max-w-container-max mx-auto px-space-lg flex flex-col md:flex-row items-center justify-between gap-space-md"><div class="flex items-center gap-space-sm"><span class="font-body-sm text-body-sm text-on-surface-variant">© 2026 VeciRed Marketplace. Conexión local confiable.</span></div><nav class="flex flex-wrap items-center justify-center gap-space-md" data-active-classes="text-on-surface font-semibold"><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="terminos-de-servicio" href="INT-00-teryser.html">Términos de Servicio</a><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="politica-de-privacidad" href="INT-00-poldepri.html">Política de Privacidad</a><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="proteccion-de-datos" href="INT-00-prodeda.html">Protección de Datos</a><a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="centro-de-ayuda" href="INT-00-cendeayu.html">Centro de Ayuda</a></nav></div></footer>
+ 
+ <!-- Banner compartido (replicado desde INT-01) -->
+diff --git a/public/INT-13.html b/public/INT-13.html
+index aba6710..1c9a8ed 100644
+--- a/public/INT-13.html
++++ b/public/INT-13.html
+@@ -811,6 +811,12 @@ document.addEventListener('DOMContentLoaded', function () {
+     });
+   }
+ 
++  // Perfiles reales (id numérico de MariaDB): int-13.js reemplaza las opiniones de
++  // ejemplo, ajusta "Todas (0)" y quita "Ver más". Los filtros de abajo solo aplican
++  // a los perfiles de demostración; en un perfil real mostrarían un segundo aviso.
++  var perfilSolicitado = new URLSearchParams(window.location.search).get('profile') || '';
++  if (/^\d+$/.test(perfilSolicitado)) return;
++
+   var heading = Array.from(document.querySelectorAll('h2')).find(function (el) {
+     return el.textContent.indexOf('Opiniones de Vecinos Reales') !== -1;
+   });
+diff --git a/public/INT-14.html b/public/INT-14.html
+index 1b16a4d..0a9003a 100644
+--- a/public/INT-14.html
++++ b/public/INT-14.html
+@@ -1393,11 +1393,11 @@ document.addEventListener('DOMContentLoaded', function () {
+     if (directRequests[technician]) textarea.value = directRequests[technician].message;
+     else { textarea.value = ''; textarea.placeholder = 'Describe el trabajo que necesitas para ' + professionalDirectory[selectedProfileId].short + '…'; }
+   } else if (directRequests[technician]) textarea.value=directRequests[technician].message;
+-  // Sincroniza radios, selector y estado visual con el destino recibido por URL.
+-  updateDestinationUI();
+   textarea.addEventListener('input', function(){ textarea.dataset.userEdited='true'; });
+   updateCounter();
+   refreshCategory();
++  // Sincroniza radios, selector y estado visual con el destino recibido por URL
++  // (una sola vez, al final, cuando la categoría ya está resuelta).
+   updateDestinationUI();
+ });
+ </script>
